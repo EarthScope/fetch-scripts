@@ -2,18 +2,18 @@
 #
 # FetchData
 #
-# Find the most current version at http://service.iris.edu/clients/
+# Find the most current version at https://earthscope.github.io/fetch-scripts/
 #
 # Fetch data and related metadata from web services.  The default web
 # service are from the IRIS DMC, other FDSN web services may be
 # specified by setting the following environment variables:
 #
-# SERVICEBASE = the base URI of the service(s) to use (http://service.iris.edu/)
-# TIMESERIESWS = complete URI of service (http://service.iris.edu/fdsnws/dataselect/1)
-# METADATAWS = complete URI of service (http://service.iris.edu/fdsnws/station/1)
-# SACPZWS = complete URI of service (http://service.iris.edu/irisws/sacpz/1)
-# RESPWS = complete URI of service (http://service.iris.edu/irisws/resp/1)
-# FEDCATWS = complete URI of service (http://service.iris.edu/irisws/fedcatalog/1)
+# SERVICEBASE = the base URI of the service(s) to use (https://service.earthscope.org/)
+# TIMESERIESWS = complete URI of service (https://service.earthscope.org/fdsnws/dataselect/1)
+# METADATAWS = complete URI of service (https://service.earthscope.org/fdsnws/station/1)
+# SACPZWS = complete URI of service (https://service.earthscope.org/fdsnws/station/1 with format=sacpz&level=response)
+# RESPWS = complete URI of service (https://service.earthscope.org/fdsnws/station/1 with format=resp&level=response)
+# FEDCATWS = complete URI of service (https://service.earthscope.org/irisws/fedcatalog/1)
 #
 # This program is primarily written to select and fetch waveform data
 # but can also fetch metadata and response information if those
@@ -37,7 +37,7 @@
 #
 # 1) Command line arguments: -N, -S, -L, -C, -Q, -s, -e
 #
-# 2) A BREQ_FAST formatted file, http://ds.iris.edu/manuals/breq_fast.htm
+# 2) A BREQ_FAST formatted file
 #
 # 3) A selection file containing a list of:
 #    Net Sta Loc Chan Start End
@@ -282,7 +282,7 @@
 #    start time in the pattern #.#[SMHD], e.g. 30m, 1h, 2D, etc.
 #  - Allow -F option to accept a list of data centers that is passed
 #    to the Federator to limit the response to specific centers.
-#    Centers: http://service.iris.edu/irisws/fedcatalog/1/datacenters
+#    Centers: http://service.earthscope.org/irisws/fedcatalog/1/datacenters
 #  - Add more details to help message if -h is specified more than once.
 #    Relegate lesser used options to the extended help and add more details
 #    of federation usage and specification of alternate WS endpoints.
@@ -298,6 +298,14 @@
 #  - Add ":raw" to output file handles for binary writing under Windows
 #    Changes suggested by menke at ldeo.
 #
+# 2026.188:
+#  - Change service base URL to https://service.earthscope.org
+#  - Change resp service URL to https://service.earthscope.org/fdsnws/station/1
+#    with format=resp&level=response
+#  - Change sacpz service URL to https://service.earthscope.org/fdsnws/station/1
+#    with format=sacpz&level=response
+#  - Allow the -m option to specify "-" for stdout.
+#
 #  Author: Chad Trabant, EarthScope Data Services
 
 use strict;
@@ -310,12 +318,12 @@ use HTTP::Status qw(status_message);
 use HTTP::Date;
 use Time::HiRes qw(usleep);
 
-my $version = "2025.126";
+my $version = "2026.188";
 
 my $scriptname = basename($0);
 
 # Default web service base
-my $servicebase = 'http://service.iris.edu';
+my $servicebase = 'https://service.earthscope.org';
 
 # Check for environment variable overrides for servicebase
 $servicebase = $ENV{'SERVICEBASE'} if ( exists $ENV{'SERVICEBASE'} );
@@ -334,13 +342,13 @@ my $metadataservice = "$servicebase/fdsnws/station/1";
 $metadataservice = $ENV{'METADATAWS'} if ( exists $ENV{'METADATAWS'} );
 
 # Web service for SAC P&Z
-my $sacpzservice = "$servicebase/irisws/sacpz/1";
+my $sacpzservice = "$servicebase/fdsnws/station/1";
 
 # Check for environment variable override for sacpzservice
 $sacpzservice = $ENV{'SACPZWS'} if ( exists $ENV{'SACPZWS'} );
 
 # Web service for RESP
-my $respservice = "$servicebase/irisws/resp/1";
+my $respservice = "$servicebase/fdsnws/station/1";
 
 # Check for environment variable override for respservice
 $respservice = $ENV{'RESPWS'} if ( exists $ENV{'RESPWS'} );
@@ -454,7 +462,7 @@ my $required = (defined $net || defined $sta ||
 
 if ( ! $getoptsret || $usage || ! $required ) {
   print "$scriptname: collect time series and related metadata (version $version)\n";
-  print "http://service.iris.edu/clients/\n\n";
+  print "https://earthscope.github.io/fetch-scripts/\n\n";
   print "Usage: $scriptname [options]\n\n";
   print " Options:\n";
   print " -v                Increase verbosity, may be specified multiple times\n";
@@ -482,7 +490,7 @@ if ( ! $getoptsret || $usage || ! $required ) {
   print " -o outfile        Fetch time series data and write to output file\n";
   print " -sd sacpzdir      Fetch SAC P&Zs and write files to sacpzdir\n";
   print " -rd respdir       Fetch RESP and write files to respdir\n";
-  print " -m metafile       Write basic metadata to specified file\n";
+  print " -m metafile       Write basic metadata to specified file (use '-' for stdout)\n";
   print " -X SXMLfile       Write response-level StationXML to specified file\n";
   print "\n";
 
@@ -498,15 +506,15 @@ if ( ! $getoptsret || $usage || ! $required ) {
     print "\n";
     print "== Specifying data centers for federation\n";
     print "  List of data center identifiers:\n";
-    print "    http://service.iris.edu/irisws/fedcatalog/1/datacenters\n";
+    print "    https://service.earthscope.org/irisws/fedcatalog/1/datacenters\n";
     print "  To avoid a center, negate it by adding a 'not' prefix, e.g. 'notIRISDMC'\n";
     print "\n";
     print "== Specifying alternate web service endpoints (when not Federating)\n";
     print "  Alternate service endpoints may be specified using the following options:\n";
-    print " -timeseriesws URL  (e.g. http://service.iris.edu/fdsnws/dataselect/1)\n";
-    print " -metadataws URL  (e.g. http://service.iris.edu/fdsnws/station/1)\n";
-    print " -respws URL  (e.g. http://service.iris.edu/irisws/resp/1)\n";
-    print " -sacpzws URL  (e.g. http://service.iris.edu/irisws/sacpz/1/)\n";
+    print " -timeseriesws URL  (e.g. https://service.earthscope.org/fdsnws/dataselect/1)\n";
+    print " -metadataws URL  (e.g. https://service.earthscope.org/fdsnws/station/1)\n";
+    print " -respws URL  (e.g. https://service.earthscope.org/fdsnws/station/1 with format=resp&level=response)\n";
+    print " -sacpzws URL  (e.g. https://service.earthscope.org/fdsnws/station/1 with format=sacpz&level=response)\n";
     print "\n";
   }
 
@@ -528,7 +536,7 @@ if ( $outfileapp ) {
 if ( $metafileapp ) {
   die "Cannot specify both -m and -M\n" if ( $metafile );
 
-  if ( -f "$metafileapp" ) {
+  if ( $metafileapp ne "-" && -f "$metafileapp" ) {
     truncate ($metafileapp, 0) || die "Cannot truncate existing file $metafileapp\n";
   }
 
@@ -890,7 +898,7 @@ foreach my $dckey ( sort keys %datacenter ) {
       # Open metadata file, appending if requested, adding data center prefix if needed
       my $mode = ( defined $metafileapp ) ? ">>:raw" : ">:raw";
       my $metafilename = $metafile;
-      if ( ! defined $metafileapp && $dckey ) {
+      if ( $metafilename ne "-" && ! defined $metafileapp && $dckey ) {
         # Add data center identifier, $dckey, to the beginning of the file name
         my ($volume,$directories,$file) = File::Spec->splitpath ($metafilename);
 
@@ -902,10 +910,15 @@ foreach my $dckey ( sort keys %datacenter ) {
         }
       }
 
-      open (META, $mode, $metafilename) || die "Cannot open metadata file '$metafilename': $!\n";
+      if ( $metafilename ne "-" ) {
+        open (META, $mode, $metafilename) || die "Cannot open metadata file '$metafilename': $!\n";
+      }
+      else {
+        open (META, ">&:raw", \*STDOUT) || die "Cannot open STDOUT: $!\n";
+      }
 
-      printf STDERR "Writing metadata (%d channel epochs) to file: %s\n",
-      scalar @{$datacenter{$dckey}{metadata}}, $metafilename if ( $verbose >= 0 );
+      printf STDERR "Writing metadata (%d channel epochs) to %s\n",
+      scalar @{$datacenter{$dckey}{metadata}}, ($metafilename eq "-") ? "stdout" : "file: $metafilename" if ( $verbose >= 0 );
 
       # Print data center identifier
       printf META "#$dckey: %s\n", $datacenter{$dckey}{website} if ( $dckey );
@@ -1556,7 +1569,7 @@ sub FetchSACPZ {
     }
 
     # Create web service URI
-    my $uri = $datacenter{$dckey}{sacpzws} . "/query?net=$rnet&sta=$rsta&loc=$rloc&cha=$rchan";
+    my $uri = $datacenter{$dckey}{sacpzws} . "/query?format=sacpz&level=response&net=$rnet&sta=$rsta&loc=$rloc&cha=$rchan";
     $uri .= "&starttime=$rstart" if ( $rstart );
     $uri .= "&endtime=$rend" if ( $rend );
 
@@ -1663,7 +1676,7 @@ sub FetchRESP {
     }
 
     # Create web service URI
-    my $uri = $datacenter{$dckey}{respws} . "/query?net=$rnet&sta=$rsta&loc=$rloc&cha=$rchan";
+    my $uri = $datacenter{$dckey}{respws} . "/query?format=resp&level=response&net=$rnet&sta=$rsta&loc=$rloc&cha=$rchan";
     $uri .= "&starttime=$rstart" if ( $rstart );
     $uri .= "&endtime=$rend" if ( $rend );
 

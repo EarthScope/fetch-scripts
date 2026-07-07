@@ -1,5 +1,8 @@
 # fetch-scripts - command line access to seismic data
 
+> [!NOTE]
+> These scripts are deprecated, replacement options will be posted here in the future.
+
 Convenient access to seismological data via FDSN and other web services.
 
 The scripts are written in Perl and Python and should run on most systems.
