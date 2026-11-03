@@ -26,6 +26,7 @@
 # release 5.10 or newer, older versions of Perl might require the
 # installation of the following modules (and their dependencies):
 #   Bundle::LWP (libwww-perl)
+#   JSON::PP (core in Perl 5.14+, needed for EarthScope token authentication)
 #
 ## Data selection
 #
@@ -306,6 +307,15 @@
 #    with format=sacpz&level=response
 #  - Allow the -m option to specify "-" for stdout.
 #
+# 2026.306:
+#  - Add EarthScope OAuth2 token authentication.  Tokens are stored and
+#    refreshed in ~/.earthscope/<profile>/tokens.json, compatible with the
+#    EarthScope SDK and 'es' CLI.  Tokens are required, and used
+#    automatically, for requests to earthscope.org and iris.edu hosts.
+#  - Add --login to log in using the device code flow and --profile to
+#    select the token profile.
+#  - Deprecate -a user:pass for EarthScope services.
+#
 #  Author: Chad Trabant, EarthScope Data Services
 
 use strict;
@@ -314,11 +324,18 @@ use File::Spec;
 use Getopt::Long;
 use LWP 5.806; # Require minimum version
 use LWP::UserAgent;
+use URI;
 use HTTP::Status qw(status_message);
 use HTTP::Date;
 use Time::HiRes qw(usleep);
+use MIME::Base64 qw(decode_base64);
+use File::Temp;
+use File::Path qw(make_path);
 
-my $version = "2026.188";
+# JSON::PP is only needed for token authentication
+my $havejson = eval { require JSON::PP; 1 };
+
+my $version = "2026.306";
 
 my $scriptname = basename($0);
 
@@ -393,6 +410,8 @@ my $mslopt     = undef;
 my $lsoopt     = undef;
 my $appname    = undef;
 my $auth       = undef;
+my $login      = undef;
+my $profile    = undef;
 my $outfile    = undef;
 my $outfileapp = undef;
 my $sacpzdir   = undef;
@@ -405,6 +424,20 @@ my $noretry    = undef;
 my $retries    = 10;
 my $federate   = undef;
 my $exitvalue  = 0;
+
+# EarthScope OAuth2 settings, same defaults and environment variables as the
+# Python EarthScope SDK.  Tokens are stored in ~/.earthscope/<profile>/tokens.json
+my $oauthdomain   = $ENV{'ES_OAUTH2__DOMAIN'}    || 'https://login.earthscope.org/';
+$oauthdomain .= '/' if ( $oauthdomain !~ /\/$/ );
+my $oauthclientid = $ENV{'ES_OAUTH2__CLIENT_ID'} || 'b9DtAFBd6QvMg761vI3YhYquNZbJX5G0';
+my $oauthaudience = $ENV{'ES_OAUTH2__AUDIENCE'}  || 'https://api.earthscope.org';
+my $oauthscope    = $ENV{'ES_OAUTH2__SCOPE'}     || 'offline_access';
+my %tokens        = ();      # access_token, id_token, refresh_token
+my $tokensloaded  = 0;
+my $tokenswarned  = 0;
+my $tokensource   = undef;   # Where the access token came from, for verbose output
+my $bearernoted   = 0;       # Bearer token use already reported
+my $authwarned    = 0;
 
 my $inflater   = undef;
 
@@ -441,6 +474,8 @@ my $getoptsret = GetOptions(
     'lso'              => \$lsoopt,
     'appname|A=s'      => \$appname,
     'auth|a=s'         => \$auth,
+    'login'            => \$login,
+    'profile=s'        => \$profile,
     'outfile|o=s'      => \$outfile,
     'outfileapp|O=s'   => \$outfileapp,
     'sacpzdir|sd=s'    => \$sacpzdir,
@@ -460,7 +495,7 @@ my $required = (defined $net || defined $sta ||
                 defined $starttime || defined $endtime ||
                 defined $selectfile || defined $bfastfile );
 
-if ( ! $getoptsret || $usage || ! $required ) {
+if ( ! $getoptsret || $usage || ! ( $required || $login ) ) {
   print "$scriptname: collect time series and related metadata (version $version)\n";
   print "https://earthscope.github.io/fetch-scripts/\n\n";
   print "Usage: $scriptname [options]\n\n";
@@ -481,7 +516,10 @@ if ( ! $getoptsret || $usage || ! $required ) {
   print "                     Specify circular region with optional minimum radius\n";
   print " -l listfile       Read list of selections from file\n";
   print " -b bfastfile      Read list of selections from BREQ_FAST file\n";
-  print " -a user:pass      User and password for access to restricted data\n";
+  print " --login           Log in to EarthScope to access restricted data, tokens are stored\n";
+  print "                     in ~/.earthscope and shared with the EarthScope SDK and CLI\n";
+  print " --profile name    Use named EarthScope token profile (default: \$ES_PROFILE or 'default')\n";
+  print " -a user:pass      DEPRECATED user and password for access to restricted data\n";
   print "\n";
   print " -F [DC1[,DC2]]    Federate the request to multiple data centers if needed\n";
   print "                     Federation may be limited to an optional list of DCs\n";
@@ -519,6 +557,12 @@ if ( ! $getoptsret || $usage || ! $required ) {
   }
 
   exit 1;
+}
+
+# Log in to EarthScope, exit if no data was requested
+if ( $login ) {
+  my $loginok = &DeviceCodeLogin();
+  exit ( $loginok ? 0 : 1 ) if ( ! $required || ! $loginok );
 }
 
 # Truncate any existing appending output file and assign to outfile
@@ -1416,11 +1460,39 @@ sub FetchTimeSeriesData {
   my $groupcnt = scalar @grouprequest;
   my $fetchcnt = 1;
   my $outoffset = 0;
+  my $forcerefresh = 0;
   foreach my $groupref ( @grouprequest ) {
   REDOGROUP:
     # Create web service URI
     my $query = ( $auth ) ? "queryauth" : "query";
     my $uri = $datacenter{$dckey}{timeseriesws} . "/$query";
+
+    # Use an EarthScope token for EarthScope hosts unless user:pass was specified
+    my $eshost = &IsEarthScopeHost (&UriHost ($uri));
+    my $bearer = undef;
+    if ( $eshost && ! $auth && ! &IsTokenEndpoint ($uri) ) {
+      print STDERR "Cannot send EarthScope token, request is not HTTPS: '$uri'\n";
+      last;
+    }
+    elsif ( $eshost && ! $auth ) {
+      $bearer = &GetAccessToken ($forcerefresh);
+      $forcerefresh = 0;
+
+      if ( ! $bearer ) {
+        print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, log in using: $scriptname --login\n";
+        last;
+      }
+
+      if ( ! $bearernoted || $verbose >= 2 ) {
+        $bearernoted = 1;
+        print STDERR "Using EarthScope bearer token from $tokensource, " .
+          &TokenExpiryString ($bearer) . "\n" if ( $verbose >= 1 );
+      }
+    }
+    elsif ( $eshost && $auth && ! $authwarned ) {
+      $authwarned = 1;
+      print STDERR "WARNING: the -a user:pass option is deprecated for EarthScope services, log in using: $scriptname --login\n" if ( $verbose >= 0 );
+    }
 
     # Create POST data selection: specify options followed by selections
     my $postdata = "";
@@ -1450,12 +1522,25 @@ sub FetchTimeSeriesData {
     $ua->env_proxy;
 
     # Fetch time series data from web service using callback routine
-    my $response = $ua->post($uri, Content => $postdata, ':content_cb' => \&DLCallBack_NoGZIP );
+    my $response = $ua->post($uri, Content => $postdata, ':content_cb' => \&DLCallBack_NoGZIP,
+                             ( $bearer ) ? ( Authorization => "Bearer $bearer" ) : () );
 
     $requestfinish = Time::HiRes::time;
 
     if ( $response->code == 204 ) {
       print (STDERR "No data available\n") if ( $verbose >= 1 );
+    }
+    elsif ( $response->code == 401 && $bearer ) {
+      # If this is the first authentication failure refresh the token and try one more time
+      if ( $fetchcnt == 1 ) {
+        print STDERR "Access token rejected (HTTP 401), refreshing and retrying\n" if ( $verbose >= 1 );
+        $fetchcnt++;
+        $forcerefresh = 1;
+        goto REDOGROUP;
+      }
+
+      print (STDERR "AUTHORIZATION FAILED, access token not accepted, log in again using: $scriptname --login\n");
+      last;
     }
     elsif ( $response->code == 401 ) {
       # If this is the first authentication failure try one more time
@@ -2312,6 +2397,377 @@ sub sizestring { # sizestring (bytes)
 
 
 ######################################################################
+# IsEarthScopeHost:
+#
+# Return true if the host name is an EarthScope (earthscope.org) or
+# IRIS (iris.edu) host, the only hosts that will receive tokens.
+######################################################################
+sub IsEarthScopeHost {
+  my $host = shift;
+  return 0 if ( ! defined $host );
+  return ( lc($host) =~ /(^|\.)(earthscope\.org|iris\.edu)$/ ) ? 1 : 0;
+} # End of IsEarthScopeHost()
+
+
+######################################################################
+# UriHost:
+#
+# Return the host name of an http(s) URI string, parsed the same way
+# LWP will parse it when connecting.
+######################################################################
+sub UriHost {
+  my $uri = shift;
+  my $u = eval { URI->new ($uri) };
+  return undef if ( ! $u || ! $u->can('host') || ! $u->scheme || $u->scheme !~ /^https?$/ );
+  return $u->host;
+} # End of UriHost()
+
+
+######################################################################
+# IsTokenEndpoint:
+#
+# Return true only if the URI is https and its host is an EarthScope
+# host.  EarthScope tokens must never be sent anywhere else.
+######################################################################
+sub IsTokenEndpoint {
+  my $uri = shift;
+  my $u = eval { URI->new ($uri) };
+  return 0 if ( ! $u || ! $u->scheme || $u->scheme ne 'https' || ! $u->can('host') );
+  return &IsEarthScopeHost ($u->host);
+} # End of IsTokenEndpoint()
+
+
+######################################################################
+# TokenExpiryString:
+#
+# Return a description of the expiration time of a JWT.
+######################################################################
+sub TokenExpiryString {
+  my $jwt = shift;
+  my $exp = ( $jwt ) ? &JWTExpiry ($jwt) : undef;
+  return "expiration unknown" if ( ! defined $exp || $exp !~ /^\d+$/ );
+
+  my ($sec,$min,$hour,$mday,$mon,$year) = gmtime ($exp);
+  my $mins = int (($exp - time) / 60);
+  return sprintf ("expire%s %04d-%02d-%02dT%02d:%02d:%02dZ (%s)",
+                  ($mins < 0) ? "d" : "s",
+                  $year+1900, $mon+1, $mday, $hour, $min, $sec,
+                  ($mins < 0) ? sprintf ("%d min ago", -$mins) : "in $mins min");
+} # End of TokenExpiryString()
+
+
+######################################################################
+# TokenFilePath:
+#
+# Return the path of the EarthScope SDK tokens file for the profile.
+######################################################################
+sub TokenFilePath {
+  my $name = ( defined $profile ) ? $profile : ( $ENV{'ES_PROFILE'} || 'default' );
+  my $slug = lc ( join ('-', split (' ', $name)) );
+  my $home = ( $^O eq 'MSWin32' ) ?
+    ( $ENV{'USERPROFILE'} || $ENV{'HOME'} ) : ( $ENV{'HOME'} || $ENV{'USERPROFILE'} );
+  $home = "." if ( ! defined $home );
+
+  return File::Spec->catfile ($home, '.earthscope', $slug, 'tokens.json');
+} # End of TokenFilePath()
+
+
+######################################################################
+# LoadTokens:
+#
+# Load tokens from the SDK tokens file into %tokens, values in the
+# ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
+# variables take precedence.  Return false if the file exists but
+# cannot be used.
+######################################################################
+sub LoadTokens {
+  my $file = &TokenFilePath();
+  my $ok = 1;
+
+  %tokens = ();
+  $tokensloaded = 1;
+  $tokensource = $file;
+
+  if ( -f $file ) {
+    if ( ! $havejson ) {
+      print STDERR "Cannot read EarthScope tokens, Perl module JSON::PP is not available\n";
+      $ok = 0;
+    }
+    elsif ( open (my $fh, '<:raw', $file) ) {
+      local $/ = undef;
+      my $content = <$fh>;
+      close $fh;
+      my $data = eval { JSON::PP->new->utf8->decode ($content) };
+      if ( ref $data eq 'HASH' ) {
+        foreach my $key ( 'access_token', 'id_token', 'refresh_token' ) {
+          $tokens{$key} = $data->{$key} if ( defined $data->{$key} && ! ref $data->{$key} );
+        }
+      }
+      else {
+        print STDERR "Cannot parse EarthScope tokens file: $file\n";
+        $ok = 0;
+      }
+    }
+    else {
+      print STDERR "Cannot read EarthScope tokens file: $file: $!\n";
+      $ok = 0;
+    }
+  }
+
+  if ( $ENV{'ES_OAUTH2__ACCESS_TOKEN'} ) {
+    $tokens{access_token} = $ENV{'ES_OAUTH2__ACCESS_TOKEN'};
+    $tokensource = "environment (ES_OAUTH2__ACCESS_TOKEN)";
+  }
+  $tokens{refresh_token} = $ENV{'ES_OAUTH2__REFRESH_TOKEN'} if ( $ENV{'ES_OAUTH2__REFRESH_TOKEN'} );
+
+  return $ok;
+} # End of LoadTokens()
+
+
+######################################################################
+# SaveTokens:
+#
+# Merge the access_token, id_token and refresh_token of a token
+# response into %tokens and write them to the SDK tokens file.  The
+# file is replaced atomically and is only readable by the owner.
+######################################################################
+sub SaveTokens {
+  my $resp = shift;
+
+  %tokens = ();
+  foreach my $key ( 'access_token', 'id_token', 'refresh_token' ) {
+    $tokens{$key} = $resp->{$key} if ( defined $resp->{$key} && ! ref $resp->{$key} );
+  }
+
+  my $file = &TokenFilePath();
+  my $dir = dirname ($file);
+  my $tmpname = undef;
+
+  my $ok = eval {
+    make_path ($dir);
+    my $tmp = File::Temp->new (DIR => $dir, TEMPLATE => '.tokens-XXXXXX',
+                               SUFFIX => '.json', UNLINK => 0);
+    $tmpname = $tmp->filename;
+    binmode ($tmp);
+    print $tmp JSON::PP->new->utf8->canonical->pretty->encode (\%tokens);
+    close ($tmp) || die "close: $!\n";
+    rename ($tmpname, $file) || die "rename: $!\n";
+    1;
+  };
+
+  if ( ! $ok ) {
+    print STDERR "Cannot write EarthScope tokens file $file: $@\n";
+    unlink $tmpname if ( defined $tmpname && -f $tmpname );
+    return 0;
+  }
+
+  return 1;
+} # End of SaveTokens()
+
+
+######################################################################
+# JWTExpiry:
+#
+# Return the expiration time (epoch seconds) of a JWT access token or
+# undef if it cannot be determined.
+######################################################################
+sub JWTExpiry {
+  my $jwt = shift;
+  my @segments = split (/\./, $jwt);
+  return undef if ( scalar @segments < 2 || ! $havejson );
+
+  my $b64 = $segments[1];
+  $b64 =~ tr/-_/+\//;
+  $b64 .= '=' x ((4 - length($b64) % 4) % 4);
+
+  my $claims = eval { JSON::PP->new->utf8->decode (decode_base64 ($b64)) };
+  return ( ref $claims eq 'HASH' ) ? $claims->{exp} : undef;
+} # End of JWTExpiry()
+
+
+######################################################################
+# OAuthPost:
+#
+# POST form data to an endpoint of the identity provider.  A plain
+# LWP::UserAgent is used to avoid the credentials prompting of
+# RequestAgent.  Return the HTTP::Response and decoded JSON body.
+######################################################################
+sub OAuthPost {
+  my ($endpoint, $form) = @_;
+
+  # Credentials and refresh tokens are only ever sent to EarthScope over HTTPS
+  if ( ! &IsTokenEndpoint ($oauthdomain . $endpoint) ) {
+    print STDERR "Refusing to send EarthScope credentials to non-EarthScope or non-HTTPS endpoint: $oauthdomain$endpoint\n";
+    return (HTTP::Response->new (400, "Refused endpoint"), {});
+  }
+
+  my $ua = LWP::UserAgent->new;
+  $ua->agent($useragent);
+  $ua->env_proxy;
+  $ua->requests_redirectable ([]);
+
+  my $response = $ua->post ($oauthdomain . $endpoint, $form);
+  my $body = eval { JSON::PP->new->utf8->decode ($response->content) };
+
+  return ($response, ( ref $body eq 'HASH' ) ? $body : {});
+} # End of OAuthPost()
+
+
+######################################################################
+# RefreshTokens:
+#
+# Use the refresh token to get a new access token and save the tokens.
+# Return true on success.
+######################################################################
+sub RefreshTokens {
+  return 0 if ( ! $tokens{refresh_token} || ! $havejson );
+
+  my ($response, $body) = &OAuthPost ('oauth/token',
+                                      { grant_type    => 'refresh_token',
+                                        client_id     => $oauthclientid,
+                                        refresh_token => $tokens{refresh_token} });
+
+  if ( ! $response->is_success || ! $body->{access_token} ) {
+    print STDERR "EarthScope token refresh failed: " . $response->code . " :: " .
+      ( $body->{error_description} || $response->message ) . "\n" if ( $verbose >= 1 );
+    return 0;
+  }
+
+  # Keep the previous refresh token if the response does not rotate it
+  $body->{refresh_token} = $tokens{refresh_token} if ( ! $body->{refresh_token} );
+
+  &SaveTokens ($body);
+
+  $tokensource = &TokenFilePath();
+  $bearernoted = 0;
+  print STDERR "Refreshed EarthScope access token, new token " .
+    &TokenExpiryString ($body->{access_token}) . ", saved to $tokensource\n" if ( $verbose >= 1 );
+
+  return 1;
+} # End of RefreshTokens()
+
+
+######################################################################
+# GetAccessToken:
+#
+# Return a valid EarthScope access token, refreshing it when it is
+# close to expiration or if $force is true.  Return undef if no tokens
+# exist or they are unusable.
+######################################################################
+sub GetAccessToken {
+  my $force = shift;
+
+  my $fileok = ( $tokensloaded ) ? 1 : &LoadTokens();
+
+  if ( ! $tokens{access_token} && ! $tokens{refresh_token} ) {
+    &WarnTokens() if ( ! $fileok );
+    return undef;
+  }
+
+  # An access token supplied by the environment alone cannot be refreshed
+  return $tokens{access_token} if ( $ENV{'ES_OAUTH2__ACCESS_TOKEN'} && ! $tokens{refresh_token} );
+
+  my $isfresh = sub {
+    my $exp = ( $tokens{access_token} ) ? &JWTExpiry ($tokens{access_token}) : undef;
+    return ( defined $exp && $exp - time >= 60 );
+  };
+
+  return $tokens{access_token} if ( ! $force && &$isfresh() );
+
+  # Another process may have refreshed the tokens already
+  if ( ! $force ) {
+    &LoadTokens();
+    if ( &$isfresh() ) {
+      print STDERR "EarthScope access token was refreshed by another process\n" if ( $verbose >= 1 );
+      return $tokens{access_token};
+    }
+  }
+
+  print STDERR "Refreshing EarthScope access token: " .
+    ( ($force) ? "forced after authorization failure (HTTP 401)" : "access token expired or expiring soon" ) .
+    "\n" if ( $verbose >= 1 && $tokens{refresh_token} );
+
+  return $tokens{access_token} if ( &RefreshTokens() );
+
+  # Refresh failed, an access token that has not quite expired is still usable
+  my $exp = ( $tokens{access_token} ) ? &JWTExpiry ($tokens{access_token}) : undef;
+  return $tokens{access_token} if ( ! $force && defined $exp && $exp > time );
+
+  &WarnTokens();
+  return undef;
+} # End of GetAccessToken()
+
+
+# Warn once that the stored tokens could not be used
+sub WarnTokens {
+  return if ( $tokenswarned );
+  $tokenswarned = 1;
+  print STDERR "WARNING: stored EarthScope tokens are unusable, log in again using: $scriptname --login\n";
+} # End of WarnTokens()
+
+
+######################################################################
+# DeviceCodeLogin:
+#
+# Log in using the OAuth2 device code flow, saving the resulting
+# tokens.  Return true on success.
+######################################################################
+sub DeviceCodeLogin {
+  if ( ! $havejson ) {
+    print STDERR "Cannot log in, Perl module JSON::PP is not available\n";
+    return 0;
+  }
+
+  my ($response, $codes) = &OAuthPost ('oauth/device/code',
+                                       { client_id => $oauthclientid,
+                                         scope     => $oauthscope,
+                                         audience  => $oauthaudience });
+
+  if ( ! $response->is_success || ! $codes->{device_code} ) {
+    print STDERR "Cannot get a device code: " . $response->code . " :: " . $response->message . "\n";
+    return 0;
+  }
+
+  print STDERR "Open the following URL in a web browser to log in:\n\n";
+  print STDERR "  " . ( $codes->{verification_uri_complete} || $codes->{verification_uri} ) . "\n\n";
+  print STDERR "Confirm the code: $codes->{user_code}\n\n";
+
+  my $interval = $codes->{interval} || 5;
+  my $deadline = time + ( $codes->{expires_in} || 900 );
+
+  while ( time < $deadline ) {
+    usleep ($interval * 1E6);
+
+    my ($presp, $pbody) = &OAuthPost ('oauth/token',
+                                      { grant_type  => 'urn:ietf:params:oauth:grant-type:device_code',
+                                        device_code => $codes->{device_code},
+                                        client_id   => $oauthclientid });
+
+    if ( $presp->is_success && $pbody->{access_token} ) {
+      if ( &SaveTokens ($pbody) ) {
+        print STDERR "Successful login, tokens saved to " . &TokenFilePath() . "\n";
+        return 1;
+      }
+      return 0;
+    }
+
+    my $error = $pbody->{error} || '';
+    next if ( $error eq 'authorization_pending' );
+    if ( $error eq 'slow_down' ) {
+      $interval += 5;
+      next;
+    }
+
+    print STDERR "Login failed: " . ( $pbody->{error_description} || $error || $presp->message ) . "\n";
+    return 0;
+  }
+
+  print STDERR "Login failed: the code expired\n";
+  return 0;
+} # End of DeviceCodeLogin()
+
+
+######################################################################
 #
 # Package RequestAgent: a superclass for LWP::UserAgent with override
 # of LWP::UserAgent methods to set default user agent and handle
@@ -2339,6 +2795,17 @@ BEGIN {
       $self->cookie_jar ( {} );
 
       $self;
+    }
+
+  # Never forward a token to a non-HTTPS URI or a host that is not an EarthScope host
+  sub redirect_ok
+    {
+      my ($self, $request, $response) = @_;
+      return 0 if ( ! $self->SUPER::redirect_ok($request, $response) );
+
+      $request->remove_header('Authorization') if ( ! main::IsTokenEndpoint($request->uri->as_string) );
+
+      return 1;
     }
 
   sub get_basic_credentials

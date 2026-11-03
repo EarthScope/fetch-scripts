@@ -110,6 +110,20 @@ To collect SAC Poles and Zeros with data use the `-sd` option (using a dot for t
 $ FetchData -S COLA -C BHZ -s 2011-01-01T00:00:00 -e 2011-01-01T01:00:00 -o COLA.mseed -sd .
 ```
 
+## Authentication
+
+`FetchData` requires an EarthScope OAuth2 token to fetch time series data from EarthScope services.  Requests without a token fail with a message to log in.  Log in once with:
+
+```Console
+$ FetchData --login
+```
+
+Open the printed URL in a web browser and confirm the code.  The tokens are stored in `~/.earthscope/<profile>/tokens.json`, the same location used by the EarthScope Python SDK and `es` command line tool, so a login with either tool works for both.  Access tokens are refreshed automatically.
+
+Tokens are used automatically, with no other options, and are required for requests to `earthscope.org` and `iris.edu` hosts, and are never sent to other hosts.  Use `--profile name` (or the `ES_PROFILE` environment variable) to select a named profile.  The `ES_OAUTH2__ACCESS_TOKEN`, `ES_OAUTH2__REFRESH_TOKEN`, `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables are honored as in the SDK; settings in the SDK's `config.toml` are not read.
+
+The `-a user:pass` option (HTTP digest authentication) is deprecated for EarthScope services.
+
 ## Selecting a blank (space-space) SEED location ID
 
 Many SEED location IDs are blank. Since these location IDs are stored as a 2-character field in the SEED format a blank location ID means the field is actually 2 ASCII space characters. To specifically select blank location IDs space characters may be used. Because spaces can sometimes be troublesome to provide exactly in scripts, in selection files, etc. the web services will also accept IDs specified as '--' (two dashes) which will be mapped to spaces.

@@ -29,9 +29,13 @@ Further description and example usage can be found [in the tutorial](docs/tutori
 
 See documentation on [using the scripts with other data centers](docs/other-centers.md)
 
+## Authentication
+
+Fetching time series from EarthScope requires logging in with `FetchData --login`, tokens are shared with the EarthScope SDK and CLI.  See the [tutorial](docs/tutorial.md#authentication) for details.
+
 ## Perl requirements
 
-The Perl scripts should run with any relatively recent Perl interpreter.  In some cases, particularly for older Perl releases, you might need to install some required modules, namely **XML::SAX** and **Bundle::LWP** (libwww-perl).  The procedure to install these modules is system dependent, for most Unix/Linux OSes they can be installed using the package management system.  In addition to Perl only network access to the EarthScope web services is needed.
+The Perl scripts should run with any relatively recent Perl interpreter.  In some cases, particularly for older Perl releases, you might need to install some required modules, namely **XML::SAX**, **Bundle::LWP** (libwww-perl) and **JSON::PP** (needed by `FetchData` for token authentication).  The procedure to install these modules is system dependent, for most Unix/Linux OSes they can be installed using the package management system.  In addition to Perl only network access to the EarthScope web services is needed.
 
 For large data requests installing the **XML::SAX::ExpatXS** Perl module will significantly increase the parsing speed of XML metadata used by all scripts.
 
