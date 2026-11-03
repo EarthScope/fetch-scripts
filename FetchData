@@ -315,6 +315,24 @@
 #  - Add --login to log in using the device code flow and --profile to
 #    select the token profile.
 #  - Deprecate -a user:pass for EarthScope services.
+#  - Verify TLS certificates for EarthScope token and login requests.
+#  - Use the system CA store for TLS verification when Mozilla::CA is
+#    not installed.
+#  - Detect aborted/truncated transfers and treat them as failures.
+#  - Truncate partial output on retry, correct for append mode.
+#  - Warn that retries may duplicate data when writing to stdout.
+#  - Exit 1 when time series requests fail.
+#  - Treat 404 as no data, do not retry 403 or other permanent errors.
+#  - Remove the correct empty output file when federating.
+#  - Do not prefix stdout output with data center ID.
+#  - Write all diagnostics and prompts to stderr.
+#  - Fix crash with -F -v for data centers without selections.
+#  - Close and remove output file when there are no selections.
+#  - Remove #STREAMERROR detection, service no longer returns it.
+#  - Report token save failures after refresh.
+#  - Exit 1 on unparseable federator catalog responses.
+#  - Keep polling on transient errors during --login.
+#  - Fix time series request grouping and minor warnings.
 #
 #  Author: Chad Trabant, EarthScope Data Services
 
@@ -439,7 +457,8 @@ my $tokensource   = undef;   # Where the access token came from, for verbose out
 my $bearernoted   = 0;       # Bearer token use already reported
 my $authwarned    = 0;
 
-my $inflater   = undef;
+my $xferaborted   = undef;   # Description of an aborted transfer, set by request checks
+my $inflater      = undef;   # Inflater for RFC 1952 (gzip) data
 
 # If Compress::Raw::Zlib is available configure inflater for RFC 1952 (gzip)
 if ( eval("use Compress::Raw::Zlib; 1") ) {
@@ -765,12 +784,15 @@ if ( defined $federate ) {
     print STDERR "WARNING: Longest segment only (-lso) option is not broadly supported by data centers\n"
   }
 
-  &FederateRequest( $fedcatservice, \@selections );
+  # FederateRequest returns undef on unparseable catalog responses
+  if ( ! defined &FederateRequest( $fedcatservice, \@selections ) ) {
+    $exitvalue = 1;
+  }
 
   if ( $verbose >= 1 ) {
     printf STDERR "Federation catalog results from %d data center(s):\n", scalar keys %datacenter;
     foreach my $dckey ( sort keys %datacenter ) {
-      printf STDERR "Data center: $dckey, %d selections\n", scalar  @{$datacenter{$dckey}{selection}};
+      printf STDERR "Data center: $dckey, %d selections\n", scalar  @{$datacenter{$dckey}{selection} || []};
       print STDERR "  MetadataWS: $datacenter{$dckey}{metadataws}\n" if ( $datacenter{$dckey}{metadataws} );
       print STDERR "  TimeSeriesWS: $datacenter{$dckey}{timeseriesws}\n" if ( $datacenter{$dckey}{timeseriesws} );
       print STDERR "  SACPZWS: $datacenter{$dckey}{sacpzws}\n" if ( $datacenter{$dckey}{sacpzws} );
@@ -861,7 +883,7 @@ foreach my $dckey ( sort keys %datacenter ) {
       # Determine output file mode (overwrite or append) and add data center prefix if needed
       my $outfilemode = ( defined $outfileapp ) ? ">>:raw" : ">:raw";
       my $outfilename = $outfile;
-      if ( ! defined $outfileapp && $dckey ) {
+      if ( ! defined $outfileapp && $dckey && $outfile ne "-" ) {
         # Add data center identifier, $dckey, to the beginning of the file name
         my ($volume,$directories,$file) = File::Spec->splitpath ($outfilename);
 
@@ -936,7 +958,7 @@ foreach my $dckey ( sort keys %datacenter ) {
   # Write metadata to file
   if ( $metafile && exists $datacenter{$dckey}{metadata} ) {
     if ( scalar @{$datacenter{$dckey}{metadata}} <= 0 ) {
-      printf STDERR "No metdata available\n";
+      printf STDERR "No metadata available\n";
     }
     else {
       # Open metadata file, appending if requested, adding data center prefix if needed
@@ -1068,67 +1090,67 @@ sub ReadBFastFile {
 
     # Simple validation of BREQ FAST fields
     if ( $sta !~ /^[A-Za-z0-9*?]{1,5}$/ ) {
-      print "Unrecognized station code: '$sta', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized station code: '$sta', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $net !~ /^[-_A-Za-z0-9*?]+$/ ) {
-      print "Unrecognized network code: '$net', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized network code: '$net', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $syear !~ /^\d\d\d\d$/ ) {
-      print "Unrecognized start year: '$syear', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start year: '$syear', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $smon !~ /^\d{1,2}$/ ) {
-      print "Unrecognized start month: '$smon', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start month: '$smon', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $sday !~ /^\d{1,2}$/ ) {
-      print "Unrecognized start day: '$sday', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start day: '$sday', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $shour !~ /^\d{1,2}$/ ) {
-      print "Unrecognized start hour: '$shour', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start hour: '$shour', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $smin !~ /^\d{1,2}$/ ) {
-      print "Unrecognized start min: '$smin', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start min: '$smin', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $ssec !~ /^\d{1,2}\.?\d{0,6}?$/ ) {
-      print "Unrecognized start seconds: '$ssec', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized start seconds: '$ssec', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $eyear !~ /^\d\d\d\d$/ ) {
-      print "Unrecognized end year: '$eyear', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end year: '$eyear', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $emon !~ /^\d{1,2}$/ ) {
-      print "Unrecognized end month: '$emon', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end month: '$emon', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $eday !~ /^\d{1,2}$/ ) {
-      print "Unrecognized end day: '$eday', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end day: '$eday', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $ehour !~ /^\d{1,2}$/ ) {
-      print "Unrecognized end hour: '$ehour', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end hour: '$ehour', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $emin !~ /^\d{1,2}$/ ) {
-      print "Unrecognized end min: '$emin', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end min: '$emin', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $esec !~ /^\d{1,2}\.?\d{0,6}?$/ ) {
-      print "Unrecognized end seconds: '$esec', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized end seconds: '$esec', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( $count !~ /^\d+$/ || $count <= 0 ) {
-      print "Invalid channel count field: '$count', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Invalid channel count field: '$count', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
     if ( scalar @chans <= 0 ) {
-      print "No channels specified, skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "No channels specified, skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
 
@@ -1137,29 +1159,29 @@ sub ReadBFastFile {
     $loc = pop @chans if ( scalar @chans == ($count+1) );
 
     if ( $loc && $loc !~ /^[A-Za-z0-9*?\-]{1,2}$/ ) {
-      print "Unrecognized location ID: '$loc', skipping line $linecount\n" if ( $verbose >= 1 );
+      print STDERR "Unrecognized location ID: '$loc', skipping line $linecount\n" if ( $verbose >= 1 );
       next;
     }
 
     foreach my $chan ( @chans ) {
       if ( $chan !~ /^[A-Za-z0-9*?]{1,3}$/ ) {
-        print "Unrecognized channel codes: '$chan', skipping line $linecount\n" if ( $verbose >= 1 );
+        print STDERR "Unrecognized channel codes: '$chan', skipping line $linecount\n" if ( $verbose >= 1 );
         next BFLINE;
       }
     }
 
     if ( scalar @chans != $count ) {
-      printf "Channel count field ($count) does not match number of channels specified (%d), skipping line $linecount\n",
+      printf STDERR "Channel count field ($count) does not match number of channels specified (%d), skipping line $linecount\n",
       scalar @chans if ( $verbose >= 1 );
       next;
     }
 
     # Normalize time strings
-    my ($ssec,$ssub) = split (/\./, $ssec);
-    my $start = sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $syear, $smon, $sday, $shour, $smin, $ssec);
+    my ($ssecwhole,$ssub) = split (/\./, $ssec);
+    my $start = sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $syear, $smon, $sday, $shour, $smin, $ssecwhole);
     $start .= ".$ssub" if ( $ssub );
-    my ($esec,$esub) = split (/\./, $esec);
-    my $end = sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $eyear, $emon, $eday, $ehour, $emin, $esec);
+    my ($esecwhole,$esub) = split (/\./, $esec);
+    my $end = sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $eyear, $emon, $eday, $ehour, $emin, $esecwhole);
     $end .= ".$esub" if ( $esub );
 
     # Add selection to global list for each channel
@@ -1246,6 +1268,7 @@ sub FederateRequest {
   print STDERR "Fetching federator catalog results :: " if ( $verbose >= 1 );
 
   $datasize = 0;
+  $xferaborted = undef;
   $metadataresponse = "";
 
   # Fetch metadata from web service using callback routine
@@ -1257,15 +1280,16 @@ sub FederateRequest {
 
   if ( $response->code == 204 ) {
     print (STDERR "No federator catalog results available\n") if ( $verbose >= 1 );
-    return;
+    return 0;
   }
-  elsif ( ! $response->is_success() ) {
+  elsif ( ( $xferaborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef ) || ! $response->is_success() ) {
     print (STDERR "Error fetching federator catalog result: "
-	   . $response->code . " :: " . status_message($response->code) . "\n");
+	   . ( $xferaborted ? "transfer aborted ($xferaborted)" : $response->code . " :: " . status_message($response->code) ) . "\n");
     print STDERR "------\n" . $response->decoded_content . "\n------\n";
     print STDERR "  URI: '$uri'\n" if ( $verbose >= 2 );
 
     $exitvalue = 1;
+    return undef if ( $xferaborted );
   }
   else {
     printf (STDERR "%s\n", ($nobsprint)?sizestring($datasize):"") if ( $verbose >= 1 );
@@ -1427,18 +1451,17 @@ sub FetchTimeSeriesData {
     my $reqdays = int ((($rendepoch - $rstartepoch) / 86400.0) + 0.5);
     $reqdays = 1 if ( $reqdays < 1 );
 
-    $groupsta = $wsta if ( ! defined $groupsta );
-
-    # Assume first request for a station represents all channels in terms of days
-    if ( $wsta ne $groupsta ) {
+    # Assume first request for a station represents all channels in terms of days.
+    # Start a new group on a station change when adding it would exceed groupstadays,
+    # never leaving a group empty.
+    my $stakey = "$wnet.$wsta";
+    if ( ! defined $groupsta || $stakey ne $groupsta ) {
+      if ( $grouprequest[$groupidx] && $groupdays + $reqdays > $groupstadays ) {
+        $groupidx++;
+        $groupdays = 0;
+      }
       $groupdays += $reqdays;
-      $groupsta = $wsta;
-    }
-
-    # If beyond groupstadays move to the next group
-    if ( $groupdays >= $groupstadays ) {
-      $groupdays = 0;
-      $groupidx++;
+      $groupsta = $stakey;
     }
 
     # Add request to current group
@@ -1447,6 +1470,8 @@ sub FetchTimeSeriesData {
 
   if ( ! $count ) {
     print STDERR "No data selections to request\n";
+    close OUT;
+    unlink $outfilename if ( $outfilename ne "-" && -z $outfilename );
     return;
   }
 
@@ -1459,8 +1484,11 @@ sub FetchTimeSeriesData {
   my $groupnum = 1;
   my $groupcnt = scalar @grouprequest;
   my $fetchcnt = 1;
-  my $outoffset = 0;
   my $forcerefresh = 0;
+
+  # Output position at the end of the last complete group, used to discard partial
+  # data on retry.  In append mode (-O) this is the existing size of the file.
+  my $outoffset = ( $outfilename ne "-" ) ? ( -s $outfilename || 0 ) : 0;
   foreach my $groupref ( @grouprequest ) {
   REDOGROUP:
     # Create web service URI
@@ -1472,6 +1500,7 @@ sub FetchTimeSeriesData {
     my $bearer = undef;
     if ( $eshost && ! $auth && ! &IsTokenEndpoint ($uri) ) {
       print STDERR "Cannot send EarthScope token, request is not HTTPS: '$uri'\n";
+      $exitvalue = 1;
       last;
     }
     elsif ( $eshost && ! $auth ) {
@@ -1480,6 +1509,7 @@ sub FetchTimeSeriesData {
 
       if ( ! $bearer ) {
         print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, log in using: $scriptname --login\n";
+        $exitvalue = 1;
         last;
       }
 
@@ -1516,10 +1546,14 @@ sub FetchTimeSeriesData {
     print STDERR "Downloading time series data (group $groupnum of $groupcnt) :: " if ( $verbose >= 1 );
 
     $datasize = 0;
+    $xferaborted = undef;
 
     # Create HTTP user agent
     my $ua = RequestAgent->new();
     $ua->env_proxy;
+
+    # Always verify the server certificate when sending a token
+    &RequireTLSVerify ($ua) if ( $bearer );
 
     # Fetch time series data from web service using callback routine
     my $response = $ua->post($uri, Content => $postdata, ':content_cb' => \&DLCallBack_NoGZIP,
@@ -1527,7 +1561,10 @@ sub FetchTimeSeriesData {
 
     $requestfinish = Time::HiRes::time;
 
-    if ( $response->code == 204 ) {
+    # A transfer that broke after the response started can still carry a success code
+    my $aborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef;
+
+    if ( $response->code == 204 || $response->code == 404 ) {
       print (STDERR "No data available\n") if ( $verbose >= 1 );
     }
     elsif ( $response->code == 401 && $bearer ) {
@@ -1540,6 +1577,7 @@ sub FetchTimeSeriesData {
       }
 
       print (STDERR "AUTHORIZATION FAILED, access token not accepted, log in again using: $scriptname --login\n");
+      $exitvalue = 1;
       last;
     }
     elsif ( $response->code == 401 ) {
@@ -1550,30 +1588,60 @@ sub FetchTimeSeriesData {
       }
 
       print (STDERR "AUTHORIZATION FAILED, username and password not recognized\n");
+      $exitvalue = 1;
       last;
     }
-    elsif ( ! $response->is_success() ) {
-      print (STDERR "Error fetching time series data: "
-	     . $response->code . " :: " . $response->message . "\n");
+    elsif ( ! $response->is_success() || $aborted ) {
+      my $code = $response->code;
 
-      if ( $response->code == 429 ) {
-        print STDERR "Usage has exceeded data center limit, try making fewer concurrent requests\n\n";
+      if ( $aborted ) {
+        print STDERR "\nError fetching time series data: transfer aborted ($aborted)\n";
       }
+      else {
+        print (STDERR "Error fetching time series data: "
+               . $code . " :: " . $response->message . "\n");
 
-      print STDERR "------\n" . $response->decoded_content . "\n------\n";
+        if ( $code == 429 ) {
+          print STDERR "Usage has exceeded data center limit, try making fewer concurrent requests\n\n";
+        }
+        elsif ( $code == 403 ) {
+          print STDERR "Not authorized to access the requested data\n\n";
+        }
+
+        print STDERR "------\n" . $response->decoded_content . "\n------\n";
+      }
       print STDERR "  URI: '$uri'\n" if ( $verbose > 1 );
+
+      # Failed certificate verification will not be fixed by retrying
+      my $tlsfailed = ( ! $aborted && &TLSVerifyFailed ($response) );
+      print STDERR "$tlsfailed\n" if ( $tlsfailed );
+
+      # Discard any partial data from this group, rewind to the end of the last group
+      if ( $outfilename ne "-" ) {
+        truncate (OUT, $outoffset);
+        seek (OUT, $outoffset, 0);
+      }
+      elsif ( $datasize > 0 ) {
+        print STDERR "WARNING: output is stdout, partial data from the failed request cannot be removed\n";
+      }
 
       # Exit immediately if we are not retrying
       exit 1 if ( $noretry );
 
       # Exit on fatal 400 (Bad Request) and 413 (Request Entity Too Large)
-      exit 1 if ( $response->code == 400 || $response->code == 413 );
+      exit 1 if ( $code == 400 || $code == 413 );
 
-      # For real output files rewind position to the end of the last group data
-      seek (OUT, $outoffset, 0) if ( $outfile ne "-" );
+      # Only transient failures are retried: timeout, rate limiting, server
+      # errors and aborted transfers.  Other errors, e.g. 403 and other 4xx
+      # codes, will not change with a retry so skip this group.
+      my $retryable = ( ! $tlsfailed && ( $aborted || $code == 408 || $code == 429 || $code >= 500 ) );
 
+      if ( ! $retryable ) {
+        print STDERR "Not retrying, skipping group $groupnum of $groupcnt\n";
+        $exitvalue = 1;
+      }
       # Retry in 10 seconds or give up if already tried 10 times.
-      if ( $fetchcnt < $retries ) {
+      elsif ( $fetchcnt < $retries ) {
         print STDERR "Retrying request in 10 seconds ($fetchcnt of $retries retries)\n";
         sleep 10;
         $fetchcnt++;
@@ -1581,6 +1649,7 @@ sub FetchTimeSeriesData {
       }
       else {
         print STDERR "Too many retries, giving up.\n";
+        $exitvalue = 1;
         last;
       }
     }
@@ -1603,7 +1672,7 @@ sub FetchTimeSeriesData {
 	  sizestring($totalbytes), $duration, sizestring($rate), $outfilename) if ( $verbose >= 0 );
 
   # Remove empty file
-  unlink $outfile if ( -z $outfile );
+  unlink $outfilename if ( $outfilename ne "-" && -z $outfilename );
 } # End of FetchTimeSeriesData
 
 
@@ -1669,6 +1738,7 @@ sub FetchSACPZ {
     print STDERR "Downloading $sacpzfile ($count/$total) :: " if ( $verbose >= 1 );
 
     $datasize = 0;
+    $xferaborted = undef;
 
     # Fetch data from web service using callback routine
     my $response = ( $inflater ) ?
@@ -1682,9 +1752,9 @@ sub FetchSACPZ {
     if ( $response->code == 404 || $response->code == 204 ) {
       print (STDERR "No data available\n") if ( $verbose >= 1 );
     }
-    elsif ( ! $response->is_success() ) {
+    elsif ( ( $xferaborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef ) || ! $response->is_success() ) {
       print (STDERR "Error fetching SAC PZ data: "
-	     . $response->code . " :: " . status_message($response->code) . "\n");
+	     . ( $xferaborted ? "transfer aborted ($xferaborted)" : $response->code . " :: " . status_message($response->code) ) . "\n");
       print STDERR "------\n" . $response->decoded_content . "\n------\n";
       print STDERR "  URI: '$uri'\n" if ( $verbose > 1 );
 
@@ -1700,7 +1770,7 @@ sub FetchSACPZ {
     close OUT;
 
     # Remove file if no data was fetched
-    unlink $sacpzfile if ( $datasize == 0 );
+    unlink $sacpzfile if ( $datasize == 0 || $xferaborted );
   }
 
   my $duration = Time::HiRes::time - $ftime;
@@ -1776,6 +1846,7 @@ sub FetchRESP {
     print STDERR "Downloading $respfile ($count/$total) :: " if ( $verbose >= 1 );
 
     $datasize = 0;
+    $xferaborted = undef;
 
     # Fetch data from web service using callback routine
     my $response = ( $inflater ) ?
@@ -1789,9 +1860,9 @@ sub FetchRESP {
     if ( $response->code == 404 || $response->code == 204 ) {
       print (STDERR "No data available\n") if ( $verbose >= 1 );
     }
-    elsif ( ! $response->is_success() ) {
+    elsif ( ( $xferaborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef ) || ! $response->is_success() ) {
       print (STDERR "Error fetching RESP data: "
-	     . $response->code . " :: " . status_message($response->code) . "\n");
+	     . ( $xferaborted ? "transfer aborted ($xferaborted)" : $response->code . " :: " . status_message($response->code) ) . "\n");
       print STDERR "------\n" . $response->decoded_content . "\n------\n";
       print STDERR "  URI: '$uri'\n" if ( $verbose > 1 );
 
@@ -1807,7 +1878,7 @@ sub FetchRESP {
     close OUT;
 
     # Remove file if no data was fetched
-    unlink $respfile if ( $datasize == 0 );
+    unlink $respfile if ( $datasize == 0 || $xferaborted );
   }
 
   my $duration = Time::HiRes::time - $ftime;
@@ -1867,6 +1938,7 @@ sub FetchStationXML {
   my $ftime = Time::HiRes::time;
 
   $datasize = 0;
+  $xferaborted = undef;
 
   # Fetch StationXML from web service using callback routine
   my $response = ( $inflater ) ?
@@ -1878,9 +1950,9 @@ sub FetchStationXML {
   if ( $response->code == 404 || $response->code == 204 ) {
     print (STDERR "No StationXML available\n") if ( $verbose >= 1 );
   }
-  elsif ( ! $response->is_success() ) {
+  elsif ( ( $xferaborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef ) || ! $response->is_success() ) {
     print (STDERR "Error fetching StationXML: "
-	   . $response->code . " :: " . status_message($response->code) . "\n");
+	   . ( $xferaborted ? "transfer aborted ($xferaborted)" : $response->code . " :: " . status_message($response->code) ) . "\n");
     print STDERR "------\n" . $response->decoded_content . "\n------\n";
     print STDERR "  URI: '$uri'\n" if ( $verbose >= 2 );
 
@@ -1898,7 +1970,7 @@ sub FetchStationXML {
   close OUT;
 
   # Remove file if no data was fetched
-  unlink $dcsxmlfile if ( $datasize == 0 );
+  unlink $dcsxmlfile if ( $datasize == 0 || $xferaborted );
 
 } # End of FetchStationXML
 
@@ -1943,26 +2015,99 @@ sub DLCallBack_Worker {
 
   $datasize += length($_[0]);
 
+  my $datablock = $_[0];
+
   if ( $_[1] ) {
-    my $datablock = "";
+    $datablock = "";
     $inflater->inflate($_[0], $datablock);
-    print OUT $datablock;
   }
-  else {
-    print OUT $_[0];
+
+  # Writing failures (e.g. disk full) are fatal, retrying will not help
+  if ( ! print OUT $datablock ) {
+    print STDERR "\nERROR: cannot write output: $!\n";
+    exit 1;
   }
 
   if ( $verbose >= 1 && ! $nobsprint ) {
     printf (STDERR "%-10.10s\b\b\b\b\b\b\b\b\b\b", sizestring($datasize));
   }
-
-  # Detect stream truncation by checking for a trailing "#STREAMERROR"
-  if ( $_[0] =~ /#STREAMERROR$/ ) {
-    print STDERR "\nERROR: Stream truncated, download likely incomplete\n";
-
-    exit 1;
-  }
 }
+
+
+######################################################################
+# ResponseAborted:
+#
+# Return a description of the problem if the transfer of a response
+# was cut short, otherwise return undef.  LWP reports a failure while
+# the body is being received, e.g. a broken connection or a callback
+# that died, in the X-Died and Client-Aborted headers and leaves the
+# status code as success.  A body shorter than the declared
+# Content-Length is also treated as aborted.
+#
+# Arguments: response object, number of bytes received (optional)
+######################################################################
+sub ResponseAborted {
+  my ($response, $received) = @_;
+
+  my $died = $response->header('X-Died');
+  return $died if ( $died );
+
+  my $aborted = $response->header('Client-Aborted');
+  return $aborted if ( $aborted );
+
+  my $length = $response->header('Content-Length');
+  if ( defined $received && defined $length && $length =~ /^\d+$/ && $received < $length ) {
+    return "received $received of $length bytes";
+  }
+
+  return undef;
+} # End of ResponseAborted()
+
+
+######################################################################
+# RequireTLSVerify:
+#
+# Force verification of the server certificate and host name for a
+# user agent, overriding the relaxed default set for all other
+# requests.  Used for everything that carries credentials or tokens.
+######################################################################
+sub RequireTLSVerify {
+  my $ua = shift;
+
+  return if ( ! $ua->can('ssl_opts') );
+
+  $ua->ssl_opts (verify_hostname => 1);
+
+  # Older LWP::Protocol::https versions require Mozilla::CA unless a CA
+  # file or path is given, they do not fall back to the system store.
+  return if ( $ua->ssl_opts('SSL_ca_file') || $ua->ssl_opts('SSL_ca_path') );
+  return if ( eval { require Mozilla::CA; 1 } );
+
+  # Use the default CA locations discovered by IO::Socket::SSL
+  if ( eval { require IO::Socket::SSL; IO::Socket::SSL->can('default_ca') } ) {
+    my %ca = IO::Socket::SSL::default_ca();
+    $ua->ssl_opts (SSL_ca_file => $ca{SSL_ca_file}) if ( $ca{SSL_ca_file} );
+    $ua->ssl_opts (SSL_ca_path => $ca{SSL_ca_path}) if ( $ca{SSL_ca_path} );
+  }
+} # End of RequireTLSVerify()
+
+
+######################################################################
+# TLSVerifyFailed:
+#
+# Return a help message if a response looks like a failure to verify
+# a server certificate, otherwise return undef.
+######################################################################
+sub TLSVerifyFailed {
+  my $response = shift;
+
+  my $text = ( $response->message || "" ) . " " . ( $response->header('X-Died') || "" );
+  return undef if ( $text !~ /certificate verify failed|SSL.*verif|unable to get local issuer|Can't verify SSL peers/i );
+
+  return "TLS certificate verification failed, check that the system CA certificates are\n" .
+    "installed and up to date (Perl module Mozilla::CA) or set PERL_LWP_SSL_CA_FILE,\n" .
+    "HTTPS_CA_FILE or HTTPS_CA_DIR";
+} # End of TLSVerifyFailed()
 
 
 ######################################################################
@@ -2168,6 +2313,7 @@ sub FetchMetaDataHelper {
   print STDERR "Fetching metadata :: " if ( $verbose >= 1 );
 
   $datasize = 0;
+  $xferaborted = undef;
   $metadataresponse = "";
 
   # Fetch metadata from web service using callback routine
@@ -2179,15 +2325,16 @@ sub FetchMetaDataHelper {
 
   if ( $response->code == 204 ) {
     print (STDERR "No metadata available\n") if ( $verbose >= 1 );
-    return;
+    return 0;
   }
-  elsif ( ! $response->is_success() ) {
+  elsif ( ( $xferaborted = ( $response->is_success ) ? &ResponseAborted ($response, $datasize) : undef ) || ! $response->is_success() ) {
     print (STDERR "Error fetching metadata: "
-	   . $response->code . " :: " . status_message($response->code) . "\n");
+	   . ( $xferaborted ? "transfer aborted ($xferaborted)" : $response->code . " :: " . status_message($response->code) ) . "\n");
     print STDERR "------\n" . $response->decoded_content . "\n------\n";
     print STDERR "  URI: '$uri'\n" if ( $verbose >= 2 );
 
     $exitvalue = 1;
+    return 0 if ( $xferaborted );
   }
   else {
     printf (STDERR "%s\n", ($nobsprint)?sizestring($datasize):"") if ( $verbose >= 1 );
@@ -2199,7 +2346,7 @@ sub FetchMetaDataHelper {
 	  sizestring($datasize), $duration, sizestring($rate)) if ( $verbose >= 0 );
 
   # Return if no metadata received
-  return if ( length $metadataresponse <= 0 );
+  return 0 if ( length $metadataresponse <= 0 );
 
   my $totalepochs = 0;
   my $ptime = Time::HiRes::time;
@@ -2231,14 +2378,15 @@ sub FetchMetaDataHelper {
     $mloc = "--" if ( $mloc eq "  " || $mloc eq "" );
 
     # Cleanup start and end strings, with truncation to 2038-01-01T00:00:00 for older Perls
-    my ($y,$mo,$d,$h,$m,$s) = $mstart =~ /^(\d{4,4})[-\/,:](\d{1,2})[-\/,:](\d{1,2})[-\/,:T](\d{1,2})[-\/,:](\d{1,2})[-\/,:](\d{1,2}).*/;
-    my $cstart = ( $y >= 2038 ) ? "2038-01-01T00:00:00" : sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $y,$mo,$d,$h,$m,$s);
-    my ($y,$mo,$d,$h,$m,$s) = $mend   =~ /^(\d{4,4})[-\/,:](\d{1,2})[-\/,:](\d{1,2})[-\/,:T](\d{1,2})[-\/,:](\d{1,2})[-\/,:](\d{1,2}).*/;
-    my $cend =   ( $y >= 2038 || ! $mend ) ? "2038-01-01T00:00:00" : sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $y,$mo,$d,$h,$m,$s);
+    my ($y,$mo,$d,$h,$m,$s) = ( $mstart || "" ) =~ /^(\d{4,4})[-\/,:](\d{1,2})[-\/,:](\d{1,2})[-\/,:T](\d{1,2})[-\/,:](\d{1,2})[-\/,:](\d{1,2}).*/;
+    next if ( ! defined $y );  # Skip lines with unparseable start times
+    my $cstartstr = ( $y >= 2038 ) ? "2038-01-01T00:00:00" : sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $y,$mo,$d,$h,$m,$s);
+    ($y,$mo,$d,$h,$m,$s) = ( $mend || "" ) =~ /^(\d{4,4})[-\/,:](\d{1,2})[-\/,:](\d{1,2})[-\/,:T](\d{1,2})[-\/,:](\d{1,2})[-\/,:](\d{1,2}).*/;
+    my $cendstr = ( ! defined $y || $y >= 2038 ) ? "2038-01-01T00:00:00" : sprintf ("%04d-%02d-%02dT%02d:%02d:%02d", $y,$mo,$d,$h,$m,$s);
 
     # Determine epoch times for metadata start and end for matching below
-    my $cstart = str2time ($cstart, "UTC");
-    my $cend = str2time ($cend, "UTC");
+    my $cstart = str2time ($cstartstr, "UTC");
+    my $cend = str2time ($cendstr, "UTC");
 
     # Track if metadata has been added to @metadata, only add once if matching a request
     my $metadatalisted = 0;
@@ -2543,13 +2691,27 @@ sub SaveTokens {
   my $dir = dirname ($file);
   my $tmpname = undef;
 
+  # Merge into the existing file to preserve any other fields written by the
+  # EarthScope SDK or CLI.  An unreadable or unparseable file is replaced.
+  my %merged = ();
+  if ( -f $file && open (my $fh, '<:raw', $file) ) {
+    local $/ = undef;
+    my $content = <$fh>;
+    close $fh;
+    my $existing = eval { JSON::PP->new->utf8->decode ($content) };
+    %merged = %{$existing} if ( ref $existing eq 'HASH' );
+  }
+  # Drop old token fields so a stale id_token does not outlive a refresh
+  delete $merged{$_} for ( 'access_token', 'id_token', 'refresh_token' );
+  @merged{keys %tokens} = values %tokens;
+
   my $ok = eval {
     make_path ($dir);
     my $tmp = File::Temp->new (DIR => $dir, TEMPLATE => '.tokens-XXXXXX',
                                SUFFIX => '.json', UNLINK => 0);
     $tmpname = $tmp->filename;
     binmode ($tmp);
-    print $tmp JSON::PP->new->utf8->canonical->pretty->encode (\%tokens);
+    print $tmp JSON::PP->new->utf8->canonical->pretty->encode (\%merged);
     close ($tmp) || die "close: $!\n";
     rename ($tmpname, $file) || die "rename: $!\n";
     1;
@@ -2606,7 +2768,14 @@ sub OAuthPost {
   $ua->env_proxy;
   $ua->requests_redirectable ([]);
 
+  # Always verify the server certificate, credentials and tokens are sent here
+  &RequireTLSVerify ($ua);
+
   my $response = $ua->post ($oauthdomain . $endpoint, $form);
+
+  my $tlshelp = &TLSVerifyFailed ($response);
+  print STDERR "$tlshelp\n" if ( $tlshelp );
+
   my $body = eval { JSON::PP->new->utf8->decode ($response->content) };
 
   return ($response, ( ref $body eq 'HASH' ) ? $body : {});
@@ -2636,12 +2805,15 @@ sub RefreshTokens {
   # Keep the previous refresh token if the response does not rotate it
   $body->{refresh_token} = $tokens{refresh_token} if ( ! $body->{refresh_token} );
 
-  &SaveTokens ($body);
+  # The new tokens are usable for this run even if they cannot be saved, but
+  # a rotated refresh token that is not saved will fail on the next run
+  my $saved = &SaveTokens ($body);
 
-  $tokensource = &TokenFilePath();
+  $tokensource = ( $saved ) ? &TokenFilePath() : "refresh (not saved)";
   $bearernoted = 0;
   print STDERR "Refreshed EarthScope access token, new token " .
-    &TokenExpiryString ($body->{access_token}) . ", saved to $tokensource\n" if ( $verbose >= 1 );
+    &TokenExpiryString ($body->{access_token}) .
+    ( ( $saved ) ? ", saved to $tokensource" : ", NOT saved" ) . "\n" if ( $verbose >= 1 || ! $saved );
 
   return 1;
 } # End of RefreshTokens()
@@ -2758,6 +2930,15 @@ sub DeviceCodeLogin {
       next;
     }
 
+    # Keep polling through transient failures (network trouble, server errors)
+    # that carry no error from the identity provider, except certificate problems
+    if ( ! $error && ! &TLSVerifyFailed ($presp) &&
+         ( $presp->code >= 500 || $presp->code == 408 || $presp->code == 429 ) ) {
+      print STDERR "Transient error while waiting for login: " . $presp->code . " :: " . $presp->message . ", will retry\n"
+        if ( $verbose >= 1 );
+      next;
+    }
+
     print STDERR "Login failed: " . ( $pbody->{error_description} || $error || $presp->message ) . "\n";
     return 0;
   }
@@ -2817,16 +2998,18 @@ BEGIN {
       }
       elsif (-t) {
         my $netloc = $uri->host_port;
-        print "\n";
-        print "Enter username for $realm at $netloc: ";
+        print STDERR "\n";
+        print STDERR "Enter username for $realm at $netloc: ";
         my $user = <STDIN>;
+        return (undef, undef) unless defined $user;
         chomp($user);
         return (undef, undef) unless length $user;
-        print "Password: ";
+        print STDERR "Password: ";
         system("stty -echo");
         my $password = <STDIN>;
         system("stty echo");
-        print "\n";  # because we disabled echo
+        print STDERR "\n";  # because we disabled echo
+        $password = "" unless defined $password;
         chomp($password);
         return ($user, $password);
       }
