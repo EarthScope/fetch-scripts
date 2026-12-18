@@ -332,6 +332,9 @@
 #  - Report token save failures after refresh.
 #  - Exit 1 on unparseable federator catalog responses.
 #  - Keep polling on transient errors during --login.
+#  - Read OAuth2 settings (domain, client_id, audience, scope) for the
+#    profile from ~/.earthscope/config.toml, following the SDK, so that
+#    --login and token refresh use the profile's identity provider.
 #  - Fix time series request grouping and minor warnings.
 #
 #  Author: Chad Trabant, EarthScope Data Services
@@ -443,13 +446,18 @@ my $retries    = 10;
 my $federate   = undef;
 my $exitvalue  = 0;
 
-# EarthScope OAuth2 settings, same defaults and environment variables as the
-# Python EarthScope SDK.  Tokens are stored in ~/.earthscope/<profile>/tokens.json
-my $oauthdomain   = $ENV{'ES_OAUTH2__DOMAIN'}    || 'https://login.earthscope.org/';
-$oauthdomain .= '/' if ( $oauthdomain !~ /\/$/ );
-my $oauthclientid = $ENV{'ES_OAUTH2__CLIENT_ID'} || 'b9DtAFBd6QvMg761vI3YhYquNZbJX5G0';
-my $oauthaudience = $ENV{'ES_OAUTH2__AUDIENCE'}  || 'https://api.earthscope.org';
-my $oauthscope    = $ENV{'ES_OAUTH2__SCOPE'}     || 'offline_access';
+# EarthScope OAuth2 settings, resolved by LoadOAuthSettings() from the same
+# sources, in the same order, as the Python EarthScope SDK.
+# Tokens are stored in ~/.earthscope/<profile>/tokens.json
+my %oauthdefaults = ( domain    => 'https://login.earthscope.org/',
+                      client_id => 'b9DtAFBd6QvMg761vI3YhYquNZbJX5G0',
+                      audience  => 'https://api.earthscope.org',
+                      scope     => 'offline_access' );
+my $oauthdomain   = undef;
+my $oauthclientid = undef;
+my $oauthaudience = undef;
+my $oauthscope    = undef;
+my $oauthloaded   = undef;   # LoadOAuthSettings() result, settings are loaded once
 my %tokens        = ();      # access_token, id_token, refresh_token
 my $tokensloaded  = 0;
 my $tokenswarned  = 0;
@@ -537,7 +545,8 @@ if ( ! $getoptsret || $usage || ! ( $required || $login ) ) {
   print " -b bfastfile      Read list of selections from BREQ_FAST file\n";
   print " --login           Log in to EarthScope to access restricted data, tokens are stored\n";
   print "                     in ~/.earthscope and shared with the EarthScope SDK and CLI\n";
-  print " --profile name    Use named EarthScope token profile (default: \$ES_PROFILE or 'default')\n";
+  print " --profile name    Use named EarthScope profile (default: \$ES_PROFILE or 'default'),\n";
+  print "                     settings are read from ~/.earthscope/config.toml\n";
   print " -a user:pass      DEPRECATED user and password for access to restricted data\n";
   print "\n";
   print " -F [DC1[,DC2]]    Federate the request to multiple data centers if needed\n";
@@ -2610,14 +2619,286 @@ sub TokenExpiryString {
 # Return the path of the EarthScope SDK tokens file for the profile.
 ######################################################################
 sub TokenFilePath {
-  my $name = ( defined $profile ) ? $profile : ( $ENV{'ES_PROFILE'} || 'default' );
-  my $slug = lc ( join ('-', split (' ', $name)) );
+  my $slug = lc ( join ('-', split (' ', &ProfileName())) );
+
+  return File::Spec->catfile (&EarthScopeDir(), $slug, 'tokens.json');
+} # End of TokenFilePath()
+
+
+######################################################################
+# ProfileName:
+#
+# Return the EarthScope profile name: --profile, else $ES_PROFILE,
+# else 'default'.  Empty values are treated as unset, as in the SDK.
+######################################################################
+sub ProfileName {
+  return $profile if ( defined $profile && length $profile );
+  return $ENV{'ES_PROFILE'} if ( defined $ENV{'ES_PROFILE'} && length $ENV{'ES_PROFILE'} );
+  return 'default';
+} # End of ProfileName()
+
+
+######################################################################
+# EarthScopeDir:
+#
+# Return the path of the EarthScope SDK directory, ~/.earthscope
+######################################################################
+sub EarthScopeDir {
   my $home = ( $^O eq 'MSWin32' ) ?
     ( $ENV{'USERPROFILE'} || $ENV{'HOME'} ) : ( $ENV{'HOME'} || $ENV{'USERPROFILE'} );
   $home = "." if ( ! defined $home );
 
-  return File::Spec->catfile ($home, '.earthscope', $slug, 'tokens.json');
-} # End of TokenFilePath()
+  return File::Spec->catfile ($home, '.earthscope');
+} # End of EarthScopeDir()
+
+
+######################################################################
+# LoadOAuthSettings:
+#
+# Resolve the OAuth2 domain, client_id, audience and scope for the
+# profile, following the EarthScope SDK.  Order of precedence:
+#   1. ES_OAUTH2__<KEY> environment variables (empty values ignored)
+#   2. [profile.<name>] oauth2.<key> in ~/.earthscope/config.toml
+#   3. [default] oauth2.<key> in ~/.earthscope/config.toml
+#   4. ES_BOOTSTRAP_SETTINGS environment variable (JSON)
+#   5. Built-in defaults (EarthScope production)
+#
+# As in the SDK, a profile other than 'default' must be defined in
+# config.toml.  Settings are loaded on first use, by OAuthPost(), so a
+# config problem only matters when talking to the identity provider.
+# Return false on error.
+######################################################################
+sub LoadOAuthSettings {
+  return $oauthloaded if ( defined $oauthloaded );
+  $oauthloaded = 0;
+
+  my $name = &ProfileName();
+  my $file = File::Spec->catfile (&EarthScopeDir(), 'config.toml');
+  my $config = {};
+
+  if ( -f $file ) {
+    my $content;
+    if ( open (my $fh, '<:raw', $file) ) {
+      local $/ = undef;
+      $content = <$fh>;
+      close $fh;
+    }
+    else {
+      print STDERR "Cannot read EarthScope config file $file: $!\n";
+      return 0;
+    }
+
+    $config = eval { &ParseTOML ($content) };
+    if ( ! $config ) {
+      my $err = $@; $err =~ s/\s+$//;
+      print STDERR "Cannot parse EarthScope config file $file: $err\n";
+      return 0;
+    }
+  }
+
+  my $profiles = ( ref $config->{profile} eq 'HASH' ) ? $config->{profile} : {};
+  if ( $name ne 'default' && ref $profiles->{$name} ne 'HASH' ) {
+    my $table = ( $name =~ /^[A-Za-z0-9_-]+$/ ) ? "[profile.$name]" : "[profile.\"$name\"]";
+    print STDERR "EarthScope profile '$name' does not exist, it must be defined as $table in $file\n";
+    return 0;
+  }
+
+  my $bootstrap = {};
+  if ( defined $ENV{'ES_BOOTSTRAP_SETTINGS'} ) {
+    my $data = ( $havejson ) ? eval { JSON::PP->new->utf8->decode ($ENV{'ES_BOOTSTRAP_SETTINGS'}) } : undef;
+    if ( ref $data eq 'HASH' ) {
+      $bootstrap = $data;
+    }
+    else {
+      print STDERR "WARNING: Cannot decode ES_BOOTSTRAP_SETTINGS environment variable as JSON, ignoring\n";
+    }
+  }
+
+  # Sources, lowest to highest precedence
+  my @sources = ( [ 'ES_BOOTSTRAP_SETTINGS', $bootstrap->{oauth2} ],
+                  [ "$file [default]", ( ref $config->{default} eq 'HASH' ) ? $config->{default}{oauth2} : undef ],
+                  [ "$file [profile.$name]", ( ref $profiles->{$name} eq 'HASH' ) ? $profiles->{$name}{oauth2} : undef ] );
+
+  my %value = %oauthdefaults;
+  my %from = map { $_ => 'built-in default' } keys %oauthdefaults;
+
+  foreach my $key ( keys %oauthdefaults ) {
+    foreach my $source ( @sources ) {
+      my ($desc, $settings) = @{$source};
+      next if ( ref $settings ne 'HASH' || ! defined $settings->{$key} );
+
+      my $v = $settings->{$key};
+      # Scope may be a list, as in the SDK
+      $v = join (' ', grep { defined $_ && ! ref $_ } @{$v}) if ( $key eq 'scope' && ref $v eq 'ARRAY' );
+      next if ( ref $v || ! length $v );
+
+      $value{$key} = $v;
+      $from{$key} = $desc;
+    }
+
+    my $envvar = 'ES_OAUTH2__' . uc ($key);
+    if ( defined $ENV{$envvar} && length $ENV{$envvar} ) {
+      $value{$key} = $ENV{$envvar};
+      $from{$key} = "environment ($envvar)";
+    }
+  }
+
+  $oauthdomain   = $value{domain};
+  $oauthdomain  .= '/' if ( $oauthdomain !~ /\/$/ );
+  $oauthclientid = $value{client_id};
+  $oauthaudience = $value{audience};
+  $oauthscope    = $value{scope};
+
+  if ( $verbose >= 1 ) {
+    print STDERR "EarthScope profile '$name' OAuth2 settings:\n";
+    printf STDERR "  %-9s = %s (from %s)\n", $_, $value{$_}, $from{$_} for ( 'domain', 'client_id', 'audience', 'scope' );
+  }
+
+  return ( $oauthloaded = 1 );
+} # End of LoadOAuthSettings()
+
+
+######################################################################
+# ParseTOML:
+#
+# Parse a TOML document into a nested hash reference.  Tables, array
+# tables, dotted and quoted keys, all string forms, arrays and inline
+# tables are supported.  Other scalars (numbers, booleans and dates)
+# are returned as their literal text.  Dies on syntax errors.
+######################################################################
+sub ParseTOML {
+  my $text = shift;
+  my $root = {};
+  my $table = $root;
+
+  $text =~ s/^\xEF\xBB\xBF//;  # UTF-8 BOM
+  pos ($text) = 0;
+
+  my $fail = sub {
+    my $msg = shift;
+    my $line = 1 + ( substr ($text, 0, pos ($text) || 0) =~ tr/\n// );
+    die "$msg at line $line\n";
+  };
+
+  # Skip spaces and tabs, and if requested, newlines and comments
+  my $skip = sub {
+    my $newlines = shift;
+    if ( $newlines ) { $text =~ /\G(?:[ \t\r\n]+|#[^\n]*)*/gc; }
+    else             { $text =~ /\G[ \t]*/gc; }
+  };
+
+  my $unescape = sub {
+    my $s = shift;
+    my %esc = ( b => "\b", t => "\t", n => "\n", f => "\f", r => "\r", '"' => '"', '\\' => '\\' );
+    $s =~ s{\\(?:([btnfr"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|[ \t]*\r?\n[ \t\r\n]*)}{
+      if ( defined $1 ) { $esc{$1} }
+      elsif ( defined $2 || defined $3 ) { my $c = chr (hex ( defined $2 ? $2 : $3 )); utf8::encode ($c); $c }
+      else { '' }
+    }ge;
+    return $s;
+  };
+
+  my $parsekey = sub {
+    my @keys;
+    while ( 1 ) {
+      $skip->(0);
+      if    ( $text =~ /\G([A-Za-z0-9_-]+)/gc )          { push @keys, $1; }
+      elsif ( $text =~ /\G"((?:[^"\\\n]|\\.)*)"/gc )     { push @keys, $unescape->($1); }
+      elsif ( $text =~ /\G'([^'\n]*)'/gc )               { push @keys, $1; }
+      else  { $fail->("Invalid key"); }
+      $skip->(0);
+      last if ( $text !~ /\G\./gc );
+    }
+    return @keys;
+  };
+
+  # Descend into, creating as needed, the table at a key path
+  my $descend = sub {
+    my ($t, @keys) = @_;
+    foreach my $k ( @keys ) {
+      $t->{$k} = {} if ( ! exists $t->{$k} );
+      $t = $t->{$k};
+      $t = $t->[-1] if ( ref $t eq 'ARRAY' && ref $t->[-1] eq 'HASH' );
+      $fail->("Key '$k' is not a table") if ( ref $t ne 'HASH' );
+    }
+    return $t;
+  };
+
+  my $parsevalue;
+  $parsevalue = sub {
+    if    ( $text =~ /\G"""\r?\n?(.*?"{0,2})"""(?!")/sgc )  { return $unescape->($1); }
+    elsif ( $text =~ /\G'''\r?\n?(.*?'{0,2})'''(?!')/sgc )  { return $1; }
+    elsif ( $text =~ /\G"((?:[^"\\\n]|\\.)*)"/gc )        { return $unescape->($1); }
+    elsif ( $text =~ /\G'([^'\n]*)'/gc )                  { return $1; }
+    elsif ( $text =~ /\G\[/gc ) {
+      my @array;
+      while ( 1 ) {
+        $skip->(1);
+        last if ( $text =~ /\G\]/gc );
+        push @array, $parsevalue->();
+        $skip->(1);
+        next if ( $text =~ /\G,/gc );
+        $fail->("Expected , or ] in array") if ( $text !~ /\G\]/gc );
+        last;
+      }
+      return \@array;
+    }
+    elsif ( $text =~ /\G\{/gc ) {
+      my %inline;
+      $skip->(0);
+      return \%inline if ( $text =~ /\G\}/gc );
+      while ( 1 ) {
+        my @keys = $parsekey->();
+        $fail->("Expected = in inline table") if ( $text !~ /\G=/gc );
+        $skip->(0);
+        my $last = pop @keys;
+        $descend->(\%inline, @keys)->{$last} = $parsevalue->();
+        $skip->(0);
+        next if ( $text =~ /\G,/gc );
+        $fail->("Expected , or } in inline table") if ( $text !~ /\G\}/gc );
+        last;
+      }
+      return \%inline;
+    }
+    elsif ( $text =~ /\G([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9][0-9:.]*(?:[Zz]|[+-][0-9:]+)?)/gc ) { return $1; }
+    elsif ( $text =~ /\G([A-Za-z0-9_:.+-]+)/gc )          { return $1; }
+    $fail->("Invalid value");
+  };
+
+  while ( 1 ) {
+    $skip->(1);
+    last if ( pos ($text) >= length ($text) );
+
+    if ( $text =~ /\G\[\[/gc ) {
+      my @keys = $parsekey->();
+      $fail->("Expected ]] after array table name") if ( $text !~ /\G\]\]/gc );
+      my $last = pop @keys;
+      my $parent = $descend->($root, @keys);
+      $parent->{$last} = [] if ( ! exists $parent->{$last} );
+      $fail->("Key '$last' is not an array of tables") if ( ref $parent->{$last} ne 'ARRAY' );
+      push @{$parent->{$last}}, {};
+      $table = $parent->{$last}[-1];
+    }
+    elsif ( $text =~ /\G\[/gc ) {
+      my @keys = $parsekey->();
+      $fail->("Expected ] after table name") if ( $text !~ /\G\]/gc );
+      $table = $descend->($root, @keys);
+    }
+    else {
+      my @keys = $parsekey->();
+      $fail->("Expected = after key") if ( $text !~ /\G=/gc );
+      $skip->(0);
+      my $last = pop @keys;
+      $descend->($table, @keys)->{$last} = $parsevalue->();
+    }
+
+    $skip->(0);
+    $text =~ /\G#[^\n]*/gc;
+    $fail->("Expected end of line") if ( pos ($text) < length ($text) && $text !~ /\G\r?\n/gc );
+  }
+
+  return $root;
+} # End of ParseTOML()
 
 
 ######################################################################
@@ -2752,10 +3033,14 @@ sub JWTExpiry {
 #
 # POST form data to an endpoint of the identity provider.  A plain
 # LWP::UserAgent is used to avoid the credentials prompting of
-# RequestAgent.  Return the HTTP::Response and decoded JSON body.
+# RequestAgent.  The OAuth2 settings are loaded and client_id added to
+# the form.  Return the HTTP::Response and decoded JSON body.
 ######################################################################
 sub OAuthPost {
   my ($endpoint, $form) = @_;
+
+  return (HTTP::Response->new (400, "Invalid EarthScope settings"), {}) if ( ! &LoadOAuthSettings() );
+  $form->{client_id} = $oauthclientid;
 
   # Credentials and refresh tokens are only ever sent to EarthScope over HTTPS
   if ( ! &IsTokenEndpoint ($oauthdomain . $endpoint) ) {
@@ -2793,7 +3078,6 @@ sub RefreshTokens {
 
   my ($response, $body) = &OAuthPost ('oauth/token',
                                       { grant_type    => 'refresh_token',
-                                        client_id     => $oauthclientid,
                                         refresh_token => $tokens{refresh_token} });
 
   if ( ! $response->is_success || ! $body->{access_token} ) {
@@ -2891,8 +3175,7 @@ sub DeviceCodeLogin {
   }
 
   my ($response, $codes) = &OAuthPost ('oauth/device/code',
-                                       { client_id => $oauthclientid,
-                                         scope     => $oauthscope,
+                                       { scope     => $oauthscope,
                                          audience  => $oauthaudience });
 
   if ( ! $response->is_success || ! $codes->{device_code} ) {
@@ -2912,8 +3195,7 @@ sub DeviceCodeLogin {
 
     my ($presp, $pbody) = &OAuthPost ('oauth/token',
                                       { grant_type  => 'urn:ietf:params:oauth:grant-type:device_code',
-                                        device_code => $codes->{device_code},
-                                        client_id   => $oauthclientid });
+                                        device_code => $codes->{device_code} });
 
     if ( $presp->is_success && $pbody->{access_token} ) {
       if ( &SaveTokens ($pbody) ) {
