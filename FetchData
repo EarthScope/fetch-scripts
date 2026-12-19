@@ -335,6 +335,7 @@
 #  - Read OAuth2 settings (domain, client_id, audience, scope) for the
 #    profile from ~/.earthscope/config.toml, following the SDK, so that
 #    --login and token refresh use the profile's identity provider.
+#  - Fix --login not sending audience and scope on first use.
 #  - Fix time series request grouping and minor warnings.
 #
 #  Author: Chad Trabant, EarthScope Data Services
@@ -3174,6 +3175,10 @@ sub DeviceCodeLogin {
     return 0;
   }
 
+  # Load the settings before building the form, OAuthPost() would only load
+  # them after the scope and audience values are already taken
+  return 0 if ( ! &LoadOAuthSettings() );
+
   my ($response, $codes) = &OAuthPost ('oauth/device/code',
                                        { scope     => $oauthscope,
                                          audience  => $oauthaudience });
@@ -3198,6 +3203,14 @@ sub DeviceCodeLogin {
                                         device_code => $codes->{device_code} });
 
     if ( $presp->is_success && $pbody->{access_token} ) {
+      # Without a refresh token or a decodable access token the login will
+      # not be usable for long, usually an audience or scope problem
+      if ( ! $pbody->{refresh_token} || ! defined &JWTExpiry ($pbody->{access_token}) ) {
+        print STDERR "WARNING: login returned " .
+          ( ( ! $pbody->{refresh_token} ) ? "no refresh token" : "an opaque access token" ) .
+          ", check the OAuth2 audience and scope settings for profile '" . &ProfileName() . "'\n";
+      }
+
       if ( &SaveTokens ($pbody) ) {
         print STDERR "Successful login, tokens saved to " . &TokenFilePath() . "\n";
         return 1;
