@@ -1583,8 +1583,9 @@ sub FetchTimeSeriesData {
       print (STDERR "No data available\n") if ( $verbose >= 1 );
     }
     elsif ( $response->code == 401 && $bearer ) {
-      # If this is the first authentication failure refresh the token and try one more time
-      if ( $fetchcnt == 1 ) {
+      # If this is the first authentication failure refresh the token and try
+      # one more time, a token that cannot be refreshed is not retried
+      if ( $fetchcnt == 1 && $tokens{refresh_token} ) {
         print STDERR "Access token rejected (HTTP 401), refreshing and retrying\n" if ( $verbose >= 1 );
         $fetchcnt++;
         $forcerefresh = 1;
