@@ -2941,7 +2941,7 @@ sub ParseTOML {
 #
 # Load tokens from the SDK tokens file into %tokens, values in the
 # ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
-# variables take precedence.  If the file has no tokens, those in
+# variables take precedence.  If neither has tokens, those in
 # ES_BOOTSTRAP_SETTINGS are used, as in the SDK.  Return false if the
 # file exists but cannot be used.
 ######################################################################
@@ -2981,8 +2981,10 @@ sub LoadTokens {
   }
 
   # Tokens from ES_BOOTSTRAP_SETTINGS have the lowest precedence, used as
-  # a set only when the file has none so tokens are never mixed
-  if ( ! $tokens{access_token} && ! $tokens{refresh_token} ) {
+  # a set only when neither the file nor the environment has any, so
+  # tokens from different sources are never mixed
+  if ( ! $tokens{access_token} && ! $tokens{refresh_token} &&
+       ! $ENV{'ES_OAUTH2__ACCESS_TOKEN'} && ! $ENV{'ES_OAUTH2__REFRESH_TOKEN'} ) {
     my $bs = &BootstrapSettings();
     if ( ( defined $bs->{access_token} && ! ref $bs->{access_token} ) ||
          ( defined $bs->{refresh_token} && ! ref $bs->{refresh_token} ) ) {
@@ -3147,6 +3149,7 @@ sub RefreshTokens {
   my $saved = &SaveTokens ($body);
 
   $tokensource = ( $saved ) ? &TokenFilePath() : "refresh (not saved)";
+  $refreshsource = $tokensource;
   $bearernoted = 0;
   print STDERR "Refreshed EarthScope access token, new token " .
     &TokenExpiryString ($body->{access_token}) .
