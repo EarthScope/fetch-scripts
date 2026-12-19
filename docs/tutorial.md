@@ -120,7 +120,16 @@ $ FetchData --login
 
 Open the printed URL in a web browser and confirm the code.  The tokens are stored in `~/.earthscope/<profile>/tokens.json`, the same location used by the EarthScope Python SDK and `es` command line tool, so a login with either tool works for both.  Access tokens are refreshed automatically.
 
-Tokens are used automatically, with no other options, and are required for requests to `earthscope.org` and `iris.edu` hosts, and are never sent to other hosts.  Use `--profile name` (or the `ES_PROFILE` environment variable) to select a named profile.  The `ES_OAUTH2__ACCESS_TOKEN`, `ES_OAUTH2__REFRESH_TOKEN`, `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables are honored as in the SDK; settings in the SDK's `config.toml` are not read.
+Tokens are used automatically, with no other options, and are required for requests to `earthscope.org` and `iris.edu` hosts, and are never sent to other hosts.  Use `--profile name` (or the `ES_PROFILE` environment variable) to select a named profile.  As with the SDK, the `oauth2.domain`, `oauth2.client_id`, `oauth2.audience` and `oauth2.scope` settings for the profile are read from `~/.earthscope/config.toml`, where a `[profile.name]` table overrides the `[default]` table, and a profile other than `default` must be defined there.  For example:
+
+```
+[profile.dev]
+oauth2.domain = "https://login-dev.earthscope.org"
+oauth2.client_id = "<client id>"
+oauth2.audience = "https://api.dev.earthscope.org"
+```
+
+The `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables override `config.toml`, and the `ES_OAUTH2__ACCESS_TOKEN` and `ES_OAUTH2__REFRESH_TOKEN` environment variables override the stored tokens, as in the SDK.  Use `-v` to print the settings in use, and where each came from, when logging in or refreshing tokens.
 
 The `-a user:pass` option (HTTP digest authentication) is deprecated for EarthScope services.
 
