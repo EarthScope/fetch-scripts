@@ -332,14 +332,26 @@
 #  - Report token save failures after refresh.
 #  - Exit 1 on unparseable federator catalog responses.
 #  - Keep polling on transient errors during --login.
-#  - Read OAuth2 settings (domain, client_id, audience, scope) for the
-#    profile from ~/.earthscope/config.toml, following the SDK, so that
-#    --login and token refresh use the profile's identity provider.
-#  - Fix --login not sending audience and scope on first use.
-#  - Use tokens in ES_BOOTSTRAP_SETTINGS when the tokens file has none,
-#    as the SDK, require oauth2.domain to be a URL, and warn that a
-#    configured oauth2.client_secret is not supported.
 #  - Fix time series request grouping and minor warnings.
+#
+# 2026.353:
+#  - Fix --login to use the correct audience and scope for the profile.
+#  - Read OAuth2 settings (domain, client_id, audience, scope) for the
+#    profile from ~/.earthscope/config.toml, [profile.NAME] then
+#    [default], as the EarthScope SDK, so that --login and token refresh
+#    use the profile's identity provider.  A profile other than 'default'
+#    must be defined there.  Settings are only read when logging in or
+#    refreshing tokens.
+#  - Use OAuth2 settings and tokens in ES_BOOTSTRAP_SETTINGS (e.g. GeoLab)
+#    with the lowest precedence, as the SDK.
+#  - Require oauth2.domain to be a URL, warn that a configured
+#    oauth2.client_secret is not supported.
+#  - Print the OAuth2 settings in use, and their sources, with -v.
+#  - Warn when a login returns no refresh token or an opaque access token.
+#  - Name the source of unusable or rejected tokens, and advise updating
+#    the ES_OAUTH2__* variable instead of --login when it set the token.
+#  - Do not retry a rejected access token that cannot be refreshed.
+#  - Treat an empty --profile value as unset.
 #
 #  Author: Chad Trabant, EarthScope Data Services
 
@@ -360,7 +372,7 @@ use File::Path qw(make_path);
 # JSON::PP is only needed for token authentication
 my $havejson = eval { require JSON::PP; 1 };
 
-my $version = "2026.306";
+my $version = "2026.353";
 
 my $scriptname = basename($0);
 
