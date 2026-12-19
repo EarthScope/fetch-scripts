@@ -334,6 +334,19 @@
 #  - Keep polling on transient errors during --login.
 #  - Fix time series request grouping and minor warnings.
 #
+# 2026.352:
+#  - Read OAuth2 settings (domain, client_id, audience, scope) for the
+#    selected profile from ~/.earthscope/config.toml as the EarthScope SDK
+#    does, [profile.NAME] then [default], so --profile can select a
+#    non-production login domain.  ES_OAUTH2__* environment variables
+#    still take precedence.
+#  - As the SDK, exit with an error if a profile other than 'default' is
+#    not defined in config.toml, and require the domain to be a URL.
+#  - Use settings and tokens in ES_BOOTSTRAP_SETTINGS with the lowest
+#    precedence, as the SDK.
+#  - Warn that a configured client_secret (client credentials flow) is
+#    not supported.
+#
 #  Author: Chad Trabant, EarthScope Data Services
 
 use strict;
@@ -353,7 +366,7 @@ use File::Path qw(make_path);
 # JSON::PP is only needed for token authentication
 my $havejson = eval { require JSON::PP; 1 };
 
-my $version = "2026.306";
+my $version = "2026.352";
 
 my $scriptname = basename($0);
 
@@ -443,13 +456,16 @@ my $retries    = 10;
 my $federate   = undef;
 my $exitvalue  = 0;
 
-# EarthScope OAuth2 settings, same defaults and environment variables as the
-# Python EarthScope SDK.  Tokens are stored in ~/.earthscope/<profile>/tokens.json
-my $oauthdomain   = $ENV{'ES_OAUTH2__DOMAIN'}    || 'https://login.earthscope.org/';
-$oauthdomain .= '/' if ( $oauthdomain !~ /\/$/ );
-my $oauthclientid = $ENV{'ES_OAUTH2__CLIENT_ID'} || 'b9DtAFBd6QvMg761vI3YhYquNZbJX5G0';
-my $oauthaudience = $ENV{'ES_OAUTH2__AUDIENCE'}  || 'https://api.earthscope.org';
-my $oauthscope    = $ENV{'ES_OAUTH2__SCOPE'}     || 'offline_access';
+# EarthScope OAuth2 settings, same defaults, environment variables and
+# ~/.earthscope/config.toml profile settings as the Python EarthScope SDK,
+# set by ConfigureOAuth() after options are parsed.
+# Tokens are stored in ~/.earthscope/<profile>/tokens.json
+my $oauthdomain   = undef;
+my $oauthclientid = undef;
+my $oauthaudience = undef;
+my $oauthscope    = undef;
+my $oauthsource   = undef;   # Where the OAuth2 domain came from, for verbose output
+my $bootstrapcache = undef;  # Decoded ES_BOOTSTRAP_SETTINGS oauth2 settings
 my %tokens        = ();      # access_token, id_token, refresh_token
 my $tokensloaded  = 0;
 my $tokenswarned  = 0;
@@ -577,6 +593,9 @@ if ( ! $getoptsret || $usage || ! ( $required || $login ) ) {
 
   exit 1;
 }
+
+# Set OAuth2 settings for the selected profile
+&ConfigureOAuth();
 
 # Log in to EarthScope, exit if no data was requested
 if ( $login ) {
@@ -2610,14 +2629,304 @@ sub TokenExpiryString {
 # Return the path of the EarthScope SDK tokens file for the profile.
 ######################################################################
 sub TokenFilePath {
-  my $name = ( defined $profile ) ? $profile : ( $ENV{'ES_PROFILE'} || 'default' );
-  my $slug = lc ( join ('-', split (' ', $name)) );
+  my $slug = lc ( join ('-', split (' ', &ProfileName())) );
+
+  return File::Spec->catfile (&EarthScopeDir(), $slug, 'tokens.json');
+} # End of TokenFilePath()
+
+
+######################################################################
+# ProfileName:
+#
+# Return the selected EarthScope profile name.
+######################################################################
+sub ProfileName {
+  return ( defined $profile ) ? $profile : ( $ENV{'ES_PROFILE'} || 'default' );
+} # End of ProfileName()
+
+
+######################################################################
+# EarthScopeDir:
+#
+# Return the path of the EarthScope SDK directory, ~/.earthscope
+######################################################################
+sub EarthScopeDir {
   my $home = ( $^O eq 'MSWin32' ) ?
     ( $ENV{'USERPROFILE'} || $ENV{'HOME'} ) : ( $ENV{'HOME'} || $ENV{'USERPROFILE'} );
   $home = "." if ( ! defined $home );
 
-  return File::Spec->catfile ($home, '.earthscope', $slug, 'tokens.json');
-} # End of TokenFilePath()
+  return File::Spec->catfile ($home, '.earthscope');
+} # End of EarthScopeDir()
+
+
+######################################################################
+# ReadConfigToml:
+#
+# Return a hash reference of the EarthScope SDK ~/.earthscope/config.toml
+# file, parsed into nested hashes, or an empty hash reference if there is
+# no file.  Only the subset of TOML needed for the oauth2 settings is
+# supported: tables, dotted keys, basic and literal strings, and single
+# line arrays and inline tables.  Lines that cannot be parsed are
+# reported if they may contain oauth2 settings, other lines are skipped.
+######################################################################
+sub ReadConfigToml {
+  my $file = &ConfigTomlPath();
+  my %doc = ();
+
+  return \%doc if ( ! -f $file );
+
+  my $fh;
+  if ( ! open ($fh, '<:raw', $file) ) {
+    print STDERR "WARNING: Cannot read $file: $!\n" if ( $verbose >= 0 );
+    return \%doc;
+  }
+
+  my @table = ();   # Path of the current table, empty for the top level
+  my $lineno = 0;
+  while ( my $line = <$fh> ) {
+    $lineno++;
+    $line =~ s/\r?\n$//;
+    next if ( $line =~ /^\s*(#|$)/ );
+
+    my $ok = 0;
+    pos ($line) = 0;
+
+    # Table header: [a.b."c d"], arrays of tables ([[...]]) are not supported
+    if ( $line =~ /^\s*\[(?!\[)/gc ) {
+      my @path = &TomlParseKey (\$line);
+      if ( @path && $line =~ /\G\s*\]\s*(#.*)?$/gc ) {
+        @table = @path;
+        &TomlAssign (\%doc, \@table, {}, 1);
+        $ok = 1;
+      }
+    }
+    elsif ( $line !~ /^\s*\[\[/ ) {
+      my @key = &TomlParseKey (\$line);
+      if ( @key && $line =~ /\G\s*=/gc ) {
+        my $value = &TomlParseValue (\$line);
+        if ( defined $value && $line =~ /\G\s*(#.*)?$/gc ) {
+          &TomlAssign (\%doc, [ @table, @key ], $value);
+          $ok = 1;
+        }
+      }
+    }
+
+    if ( ! $ok && ( $line =~ /oauth2/ || grep { $_ eq 'oauth2' } @table ) ) {
+      print STDERR "WARNING: Cannot parse line $lineno of $file, skipping: $line\n" if ( $verbose >= 0 );
+    }
+  }
+  close $fh;
+
+  return \%doc;
+} # End of ReadConfigToml()
+
+
+# Return the path of the EarthScope SDK configuration file
+sub ConfigTomlPath {
+  return File::Spec->catfile (&EarthScopeDir(), 'config.toml');
+}
+
+
+# Parse a TOML key (bare, quoted, dotted) at pos() of the string
+# reference, return its parts or an empty list.
+sub TomlParseKey {
+  my $sref = shift;
+  my @parts = ();
+
+  while ( 1 ) {
+    if    ( $$sref =~ /\G\s*"((?:[^"\\]|\\.)*)"/gc ) { push (@parts, &TomlUnescape ($1)); }
+    elsif ( $$sref =~ /\G\s*'([^']*)'/gc )           { push (@parts, $1); }
+    elsif ( $$sref =~ /\G\s*([A-Za-z0-9_-]+)/gc )     { push (@parts, $1); }
+    else  { return (); }
+
+    last if ( $$sref !~ /\G\s*\./gc );
+  }
+
+  return @parts;
+}
+
+
+# Parse a TOML value at pos() of the string reference: strings, arrays,
+# inline tables and bare values (numbers, booleans) as strings.  Return
+# undef if it cannot be parsed.
+sub TomlParseValue {
+  my $sref = shift;
+
+  return &TomlUnescape ($1) if ( $$sref =~ /\G\s*"((?:[^"\\]|\\.)*)"/gc );
+  return $1 if ( $$sref =~ /\G\s*'([^']*)'/gc );
+
+  if ( $$sref =~ /\G\s*\[/gc ) {
+    my @array = ();
+    return \@array if ( $$sref =~ /\G\s*\]/gc );
+    while ( 1 ) {
+      my $value = &TomlParseValue ($sref);
+      return undef if ( ! defined $value );
+      push (@array, $value);
+      $$sref =~ /\G\s*,/gc;
+      return \@array if ( $$sref =~ /\G\s*\]/gc );
+      return undef if ( $$sref =~ /\G\s*(#.*)?$/gc );
+    }
+  }
+
+  if ( $$sref =~ /\G\s*\{/gc ) {
+    my %table = ();
+    return \%table if ( $$sref =~ /\G\s*\}/gc );
+    while ( 1 ) {
+      my @key = &TomlParseKey ($sref);
+      return undef if ( ! @key || $$sref !~ /\G\s*=/gc );
+      my $value = &TomlParseValue ($sref);
+      return undef if ( ! defined $value );
+      &TomlAssign (\%table, \@key, $value);
+      return \%table if ( $$sref =~ /\G\s*\}/gc );
+      return undef if ( $$sref !~ /\G\s*,/gc );
+    }
+  }
+
+  return $1 if ( $$sref =~ /\G\s*([^\s,\]\}#"']+)/gc );
+
+  return undef;
+}
+
+
+# Unescape the common escapes of a TOML basic string
+sub TomlUnescape {
+  my $s = shift;
+  my %esc = ( 'n' => "\n", 't' => "\t", 'r' => "\r", '"' => '"', '\\' => '\\' );
+  $s =~ s/\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)/
+    ( length $1 > 1 ) ? chr (hex (substr ($1, 1))) : ( exists $esc{$1} ? $esc{$1} : "\\$1" )/ge;
+  return $s;
+}
+
+
+# Assign a value at a key path in nested hashes, merging tables.  If
+# $istable is true only create the table.
+sub TomlAssign {
+  my ($doc, $path, $value, $istable) = @_;
+  my @path = @{$path};
+  my $last = pop @path;
+  my $node = $doc;
+
+  foreach my $part ( @path ) {
+    $node->{$part} = {} if ( ref $node->{$part} ne 'HASH' );
+    $node = $node->{$part};
+  }
+
+  if ( $istable ) {
+    $node->{$last} = {} if ( ref $node->{$last} ne 'HASH' );
+  }
+  elsif ( ref $value eq 'HASH' && ref $node->{$last} eq 'HASH' ) {
+    &TomlAssign ($node->{$last}, [ $_ ], $value->{$_}) foreach ( keys %{$value} );
+  }
+  else {
+    $node->{$last} = $value;
+  }
+}
+
+
+######################################################################
+# BootstrapSettings:
+#
+# Return a hash reference of the oauth2 settings in the JSON encoded
+# ES_BOOTSTRAP_SETTINGS environment variable, used by compute
+# environments such as GeoLab, or an empty hash reference.
+######################################################################
+sub BootstrapSettings {
+  return $bootstrapcache if ( defined $bootstrapcache );
+  $bootstrapcache = {};
+
+  return $bootstrapcache if ( ! $ENV{'ES_BOOTSTRAP_SETTINGS'} || ! $havejson );
+
+  my $data = eval { JSON::PP->new->utf8->decode ($ENV{'ES_BOOTSTRAP_SETTINGS'}) };
+  if ( ref $data ne 'HASH' ) {
+    print STDERR "WARNING: Found ES_BOOTSTRAP_SETTINGS, but cannot decode it as JSON\n" if ( $verbose >= 0 );
+    return $bootstrapcache;
+  }
+
+  $bootstrapcache = $data->{oauth2} if ( ref $data->{oauth2} eq 'HASH' );
+  return $bootstrapcache;
+} # End of BootstrapSettings()
+
+
+######################################################################
+# ConfigureOAuth:
+#
+# Set the OAuth2 settings the same way as the EarthScope SDK, in order
+# of precedence:
+#   1. ES_OAUTH2__* environment variables
+#   2. [profile.NAME] in ~/.earthscope/config.toml
+#   3. [default] in ~/.earthscope/config.toml
+#   4. ES_BOOTSTRAP_SETTINGS environment variable
+#   5. built-in defaults
+#
+# As in the SDK, a profile other than 'default' must exist in
+# config.toml, exit with an error if it does not.
+######################################################################
+sub ConfigureOAuth {
+  my $name = &ProfileName();
+  my $doc = &ReadConfigToml();
+  my $bootstrap = &BootstrapSettings();
+
+  my $profiles = ( ref $doc->{profile} eq 'HASH' ) ? $doc->{profile} : {};
+  if ( $name ne 'default' && ! exists $profiles->{$name} ) {
+    my @known = sort grep { $_ ne 'default' } keys %{$profiles};
+    die "EarthScope profile '$name' does not exist, add a [profile.$name] section to " . &ConfigTomlPath() .
+      ( @known ? " (profiles found: " . join (', ', @known) . ")" : "" ) . "\n";
+  }
+
+  my @sources = ();
+  foreach my $table ( [ $profiles->{$name}, "[profile.$name] in " . &ConfigTomlPath() ],
+                      [ $doc->{default}, "[default] in " . &ConfigTomlPath() ] ) {
+    my ($t, $desc) = @{$table};
+    push (@sources, [ $t->{oauth2}, $desc ]) if ( ref $t eq 'HASH' && ref $t->{oauth2} eq 'HASH' );
+  }
+  push (@sources, [ $bootstrap, "ES_BOOTSTRAP_SETTINGS" ]);
+
+  # Return the value of a setting and its source
+  my $setting = sub {
+    my ($key, $default) = @_;
+    my $envname = 'ES_OAUTH2__' . uc ($key);
+
+    return ( $ENV{$envname}, "environment ($envname)" ) if ( defined $ENV{$envname} && $ENV{$envname} ne '' );
+
+    foreach my $source ( @sources ) {
+      my ($t, $desc) = @{$source};
+      next if ( ! exists $t->{$key} );
+      my $value = $t->{$key};
+
+      # Scope may be a list, the SDK joins it with spaces
+      $value = join (' ', @{$value}) if ( $key eq 'scope' && ref $value eq 'ARRAY' && ! grep { ref $_ } @{$value} );
+
+      if ( ! defined $value || ref $value || $value eq '' ) {
+        die "Invalid EarthScope oauth2.$key setting in $desc, expected a string\n";
+      }
+      return ( $value, $desc );
+    }
+
+    return ( $default, "default" );
+  };
+
+  my $domainsource;
+  ($oauthdomain, $domainsource) = &$setting ('domain',    'https://login.earthscope.org/');
+  ($oauthclientid)              = &$setting ('client_id', 'b9DtAFBd6QvMg761vI3YhYquNZbJX5G0');
+  ($oauthaudience)              = &$setting ('audience',  'https://api.earthscope.org');
+  ($oauthscope)                 = &$setting ('scope',     'offline_access');
+  my ($clientsecret)            = &$setting ('client_secret', undef);
+
+  # As the SDK, the domain must be an http(s) URL, a bare host name is not accepted
+  if ( $oauthdomain !~ m{^https?://[^/]}i ) {
+    die "Invalid EarthScope oauth2.domain '$oauthdomain' from $domainsource, expected a URL such as https://login.earthscope.org\n";
+  }
+  $oauthdomain .= '/' if ( $oauthdomain !~ /\/$/ );
+
+  if ( defined $clientsecret && $verbose >= 0 ) {
+    print STDERR "WARNING: EarthScope oauth2.client_secret is set, FetchData does not support the client credentials (machine-to-machine) flow, it is ignored\n";
+  }
+
+  $oauthsource = $domainsource;
+
+  print STDERR "EarthScope profile '$name', OAuth2 domain $oauthdomain from $domainsource\n"
+    if ( $verbose >= 2 );
+} # End of ConfigureOAuth()
 
 
 ######################################################################
@@ -2625,7 +2934,8 @@ sub TokenFilePath {
 #
 # Load tokens from the SDK tokens file into %tokens, values in the
 # ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
-# variables take precedence.  Return false if the file exists but
+# variables take precedence, tokens in ES_BOOTSTRAP_SETTINGS are used
+# when not otherwise found.  Return false if the file exists but
 # cannot be used.
 ######################################################################
 sub LoadTokens {
@@ -2660,6 +2970,14 @@ sub LoadTokens {
       print STDERR "Cannot read EarthScope tokens file: $file: $!\n";
       $ok = 0;
     }
+  }
+
+  # Tokens from ES_BOOTSTRAP_SETTINGS have the lowest precedence, as in the SDK
+  my $bootstrap = &BootstrapSettings();
+  foreach my $key ( 'access_token', 'id_token', 'refresh_token' ) {
+    next if ( defined $tokens{$key} || ! defined $bootstrap->{$key} || ref $bootstrap->{$key} );
+    $tokens{$key} = $bootstrap->{$key};
+    $tokensource = "ES_BOOTSTRAP_SETTINGS" if ( $key eq 'access_token' );
   }
 
   if ( $ENV{'ES_OAUTH2__ACCESS_TOKEN'} ) {
