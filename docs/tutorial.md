@@ -120,7 +120,23 @@ $ FetchData --login
 
 Open the printed URL in a web browser and confirm the code.  The tokens are stored in `~/.earthscope/<profile>/tokens.json`, the same location used by the EarthScope Python SDK and `es` command line tool, so a login with either tool works for both.  Access tokens are refreshed automatically.
 
-Tokens are used automatically, with no other options, and are required for requests to `earthscope.org` and `iris.edu` hosts, and are never sent to other hosts.  Use `--profile name` (or the `ES_PROFILE` environment variable) to select a named profile.  The `ES_OAUTH2__ACCESS_TOKEN`, `ES_OAUTH2__REFRESH_TOKEN`, `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables are honored as in the SDK; settings in the SDK's `config.toml` are not read.
+Tokens are used automatically, with no other options, and are required for requests to `earthscope.org` and `iris.edu` hosts, and are never sent to other hosts.  Use `--profile name` (or the `ES_PROFILE` environment variable) to select a named profile.  The `ES_OAUTH2__ACCESS_TOKEN`, `ES_OAUTH2__REFRESH_TOKEN`, `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables are honored as in the SDK, as are tokens in `ES_BOOTSTRAP_SETTINGS`.
+
+OAuth2 settings are read from the SDK's `~/.earthscope/config.toml` the same way as the SDK, for example to log in to a development environment with `FetchData --login --profile dev`:
+
+```toml
+# (optional) fallback settings for all profiles
+[default]
+oauth2.scope = "offline_access"
+
+# a named profile
+[profile.dev]
+oauth2.domain = "https://login-dev.earthscope.org"
+oauth2.client_id = "..."
+oauth2.audience = "..."
+```
+
+The `domain`, `client_id`, `audience` and `scope` settings are recognized, in order of precedence: `ES_OAUTH2__*` environment variables, the `[profile.NAME]` section, the `[default]` section, the `ES_BOOTSTRAP_SETTINGS` environment variable (used by compute environments such as GeoLab), then the built-in defaults.  As in the SDK, a profile other than `default` must have a `[profile.NAME]` section, the domain must be a full URL, and FetchData additionally requires it to be an HTTPS `earthscope.org` or `iris.edu` URL.  The client credentials (`client_secret`) flow is not supported.  Use `-vv` to print the login domain in use and where it came from.
 
 The `-a user:pass` option (HTTP digest authentication) is deprecated for EarthScope services.
 
