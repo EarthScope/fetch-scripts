@@ -1523,7 +1523,7 @@ sub FetchTimeSeriesData {
       $forcerefresh = 0;
 
       if ( ! $bearer ) {
-        print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, log in using: $scriptname --login\n";
+        print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, " . &LoginAdvice() . "\n";
         $exitvalue = 1;
         last;
       }
@@ -1591,7 +1591,7 @@ sub FetchTimeSeriesData {
         goto REDOGROUP;
       }
 
-      print (STDERR "AUTHORIZATION FAILED, access token not accepted, log in again using: $scriptname --login\n");
+      print (STDERR "AUTHORIZATION FAILED, access token from $tokensource not accepted, " . &LoginAdvice() . "\n");
       $exitvalue = 1;
       last;
     }
@@ -3208,6 +3208,17 @@ sub GetAccessToken {
   &WarnTokens ( ( $tokens{refresh_token} ) ? $refreshsource : $tokensource );
   return undef;
 } # End of GetAccessToken()
+
+
+# Return advice for getting a usable token.  Tokens set by the
+# ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
+# variables override a login, so logging in would not help.
+sub LoginAdvice {
+  my @vars = grep { $ENV{$_} } ( 'ES_OAUTH2__ACCESS_TOKEN', 'ES_OAUTH2__REFRESH_TOKEN' );
+
+  return "update or unset " . join (' and ', @vars) if ( @vars );
+  return "log in using: $scriptname --login";
+} # End of LoginAdvice()
 
 
 # Warn once that the tokens from a source could not be used.  Tokens
