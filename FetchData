@@ -336,6 +336,9 @@
 #    profile from ~/.earthscope/config.toml, following the SDK, so that
 #    --login and token refresh use the profile's identity provider.
 #  - Fix --login not sending audience and scope on first use.
+#  - Use tokens in ES_BOOTSTRAP_SETTINGS when the tokens file has none,
+#    as the SDK, require oauth2.domain to be a URL, and warn that a
+#    configured oauth2.client_secret is not supported.
 #  - Fix time series request grouping and minor warnings.
 #
 #  Author: Chad Trabant, EarthScope Data Services
@@ -459,10 +462,12 @@ my $oauthclientid = undef;
 my $oauthaudience = undef;
 my $oauthscope    = undef;
 my $oauthloaded   = undef;   # LoadOAuthSettings() result, settings are loaded once
+my $bootstrap     = undef;   # Decoded ES_BOOTSTRAP_SETTINGS, see BootstrapSettings()
 my %tokens        = ();      # access_token, id_token, refresh_token
 my $tokensloaded  = 0;
 my $tokenswarned  = 0;
 my $tokensource   = undef;   # Where the access token came from, for verbose output
+my $refreshsource = undef;   # Where the refresh token came from, for warnings
 my $bearernoted   = 0;       # Bearer token use already reported
 my $authwarned    = 0;
 
@@ -2704,19 +2709,8 @@ sub LoadOAuthSettings {
     return 0;
   }
 
-  my $bootstrap = {};
-  if ( defined $ENV{'ES_BOOTSTRAP_SETTINGS'} ) {
-    my $data = ( $havejson ) ? eval { JSON::PP->new->utf8->decode ($ENV{'ES_BOOTSTRAP_SETTINGS'}) } : undef;
-    if ( ref $data eq 'HASH' ) {
-      $bootstrap = $data;
-    }
-    else {
-      print STDERR "WARNING: Cannot decode ES_BOOTSTRAP_SETTINGS environment variable as JSON, ignoring\n";
-    }
-  }
-
   # Sources, lowest to highest precedence
-  my @sources = ( [ 'ES_BOOTSTRAP_SETTINGS', $bootstrap->{oauth2} ],
+  my @sources = ( [ 'ES_BOOTSTRAP_SETTINGS', &BootstrapSettings() ],
                   [ "$file [default]", ( ref $config->{default} eq 'HASH' ) ? $config->{default}{oauth2} : undef ],
                   [ "$file [profile.$name]", ( ref $profiles->{$name} eq 'HASH' ) ? $profiles->{$name}{oauth2} : undef ] );
 
@@ -2744,6 +2738,20 @@ sub LoadOAuthSettings {
     }
   }
 
+  # As in the SDK, the domain must be a URL, a bare host name is not accepted
+  if ( $value{domain} !~ m{^https?://[^/]}i ) {
+    print STDERR "Invalid EarthScope oauth2.domain '$value{domain}' from $from{domain}, " .
+      "expected a URL such as https://login.earthscope.org\n";
+    return 0;
+  }
+
+  # The client credentials (machine-to-machine) flow is not supported
+  if ( ( defined $ENV{'ES_OAUTH2__CLIENT_SECRET'} && length $ENV{'ES_OAUTH2__CLIENT_SECRET'} ) ||
+       grep { ref $_->[1] eq 'HASH' && defined $_->[1]{client_secret} } @sources ) {
+    print STDERR "WARNING: EarthScope oauth2.client_secret is set, the client credentials flow " .
+      "is not supported by $scriptname, ignoring it\n";
+  }
+
   $oauthdomain   = $value{domain};
   $oauthdomain  .= '/' if ( $oauthdomain !~ /\/$/ );
   $oauthclientid = $value{client_id};
@@ -2757,6 +2765,32 @@ sub LoadOAuthSettings {
 
   return ( $oauthloaded = 1 );
 } # End of LoadOAuthSettings()
+
+
+######################################################################
+# BootstrapSettings:
+#
+# Return a hash reference of the oauth2 settings, which may include
+# tokens, in the JSON ES_BOOTSTRAP_SETTINGS environment variable, as
+# set by compute environments such as GeoLab, or an empty hash
+# reference.  The variable is decoded once.
+######################################################################
+sub BootstrapSettings {
+  return $bootstrap if ( defined $bootstrap );
+  $bootstrap = {};
+
+  return $bootstrap if ( ! defined $ENV{'ES_BOOTSTRAP_SETTINGS'} || ! length $ENV{'ES_BOOTSTRAP_SETTINGS'} );
+
+  my $data = ( $havejson ) ? eval { JSON::PP->new->utf8->decode ($ENV{'ES_BOOTSTRAP_SETTINGS'}) } : undef;
+  if ( ref $data eq 'HASH' ) {
+    $bootstrap = $data->{oauth2} if ( ref $data->{oauth2} eq 'HASH' );
+  }
+  else {
+    print STDERR "WARNING: Cannot decode ES_BOOTSTRAP_SETTINGS environment variable as JSON, ignoring\n";
+  }
+
+  return $bootstrap;
+} # End of BootstrapSettings()
 
 
 ######################################################################
@@ -2907,8 +2941,9 @@ sub ParseTOML {
 #
 # Load tokens from the SDK tokens file into %tokens, values in the
 # ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
-# variables take precedence.  Return false if the file exists but
-# cannot be used.
+# variables take precedence.  If the file has no tokens, those in
+# ES_BOOTSTRAP_SETTINGS are used, as in the SDK.  Return false if the
+# file exists but cannot be used.
 ######################################################################
 sub LoadTokens {
   my $file = &TokenFilePath();
@@ -2917,6 +2952,7 @@ sub LoadTokens {
   %tokens = ();
   $tokensloaded = 1;
   $tokensource = $file;
+  $refreshsource = $file;
 
   if ( -f $file ) {
     if ( ! $havejson ) {
@@ -2944,11 +2980,27 @@ sub LoadTokens {
     }
   }
 
+  # Tokens from ES_BOOTSTRAP_SETTINGS have the lowest precedence, used as
+  # a set only when the file has none so tokens are never mixed
+  if ( ! $tokens{access_token} && ! $tokens{refresh_token} ) {
+    my $bs = &BootstrapSettings();
+    if ( ( defined $bs->{access_token} && ! ref $bs->{access_token} ) ||
+         ( defined $bs->{refresh_token} && ! ref $bs->{refresh_token} ) ) {
+      foreach my $key ( 'access_token', 'id_token', 'refresh_token' ) {
+        $tokens{$key} = $bs->{$key} if ( defined $bs->{$key} && ! ref $bs->{$key} && length $bs->{$key} );
+      }
+      $tokensource = $refreshsource = "ES_BOOTSTRAP_SETTINGS";
+    }
+  }
+
   if ( $ENV{'ES_OAUTH2__ACCESS_TOKEN'} ) {
     $tokens{access_token} = $ENV{'ES_OAUTH2__ACCESS_TOKEN'};
     $tokensource = "environment (ES_OAUTH2__ACCESS_TOKEN)";
   }
-  $tokens{refresh_token} = $ENV{'ES_OAUTH2__REFRESH_TOKEN'} if ( $ENV{'ES_OAUTH2__REFRESH_TOKEN'} );
+  if ( $ENV{'ES_OAUTH2__REFRESH_TOKEN'} ) {
+    $tokens{refresh_token} = $ENV{'ES_OAUTH2__REFRESH_TOKEN'};
+    $refreshsource = "environment (ES_OAUTH2__REFRESH_TOKEN)";
+  }
 
   return $ok;
 } # End of LoadTokens()
@@ -3117,7 +3169,7 @@ sub GetAccessToken {
   my $fileok = ( $tokensloaded ) ? 1 : &LoadTokens();
 
   if ( ! $tokens{access_token} && ! $tokens{refresh_token} ) {
-    &WarnTokens() if ( ! $fileok );
+    &WarnTokens (&TokenFilePath()) if ( ! $fileok );
     return undef;
   }
 
@@ -3150,16 +3202,27 @@ sub GetAccessToken {
   my $exp = ( $tokens{access_token} ) ? &JWTExpiry ($tokens{access_token}) : undef;
   return $tokens{access_token} if ( ! $force && defined $exp && $exp > time );
 
-  &WarnTokens();
+  &WarnTokens ( ( $tokens{refresh_token} ) ? $refreshsource : $tokensource );
   return undef;
 } # End of GetAccessToken()
 
 
-# Warn once that the stored tokens could not be used
+# Warn once that the tokens from a source could not be used.  Tokens
+# set by ES_OAUTH2__* environment variables override a login, so
+# advise changing them instead.
 sub WarnTokens {
+  my $source = shift;
+
   return if ( $tokenswarned );
   $tokenswarned = 1;
-  print STDERR "WARNING: stored EarthScope tokens are unusable, log in again using: $scriptname --login\n";
+
+  if ( defined $source && $source =~ /ES_OAUTH2__/ ) {
+    print STDERR "WARNING: EarthScope tokens from $source are unusable, update or unset the variable\n";
+  }
+  else {
+    print STDERR "WARNING: EarthScope tokens from " . ( $source || &TokenFilePath() ) .
+      " are unusable, log in again using: $scriptname --login\n";
+  }
 } # End of WarnTokens()
 
 

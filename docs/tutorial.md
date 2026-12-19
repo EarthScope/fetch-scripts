@@ -129,7 +129,9 @@ oauth2.client_id = "<client id>"
 oauth2.audience = "https://api.dev.earthscope.org"
 ```
 
-The `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables override `config.toml`, and the `ES_OAUTH2__ACCESS_TOKEN` and `ES_OAUTH2__REFRESH_TOKEN` environment variables override the stored tokens, as in the SDK.  Use `-v` to print the settings in use, and where each came from, when logging in or refreshing tokens.
+The settings are taken, in order of precedence, from the `ES_OAUTH2__DOMAIN`, `ES_OAUTH2__CLIENT_ID`, `ES_OAUTH2__AUDIENCE` and `ES_OAUTH2__SCOPE` environment variables, the `[profile.name]` table, the `[default]` table, the `ES_BOOTSTRAP_SETTINGS` environment variable (set by compute environments such as GeoLab), then the built-in EarthScope production defaults.  The domain must be a full HTTPS `earthscope.org` or `iris.edu` URL.  The client credentials (`client_secret`) flow is not supported.
+
+The `ES_OAUTH2__ACCESS_TOKEN` and `ES_OAUTH2__REFRESH_TOKEN` environment variables override the stored tokens, and tokens in `ES_BOOTSTRAP_SETTINGS` are used when there are no stored tokens, as in the SDK.  Use `-v` to print the settings in use, and where each came from, when logging in or refreshing tokens.
 
 The `-a user:pass` option (HTTP digest authentication) is deprecated for EarthScope services.
 
