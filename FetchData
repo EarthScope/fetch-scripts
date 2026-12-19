@@ -468,6 +468,7 @@ my $tokensloaded  = 0;
 my $tokenswarned  = 0;
 my $tokensource   = undef;   # Where the access token came from, for verbose output
 my $refreshsource = undef;   # Where the refresh token came from, for warnings
+my $failsource    = undef;   # Source of tokens GetAccessToken() could not use
 my $bearernoted   = 0;       # Bearer token use already reported
 my $authwarned    = 0;
 
@@ -1523,7 +1524,7 @@ sub FetchTimeSeriesData {
       $forcerefresh = 0;
 
       if ( ! $bearer ) {
-        print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, " . &LoginAdvice() . "\n";
+        print STDERR "AUTHORIZATION REQUIRED, EarthScope data requires a token, " . &LoginAdvice ($failsource) . "\n";
         $exitvalue = 1;
         last;
       }
@@ -1592,7 +1593,7 @@ sub FetchTimeSeriesData {
         goto REDOGROUP;
       }
 
-      print (STDERR "AUTHORIZATION FAILED, access token from $tokensource not accepted, " . &LoginAdvice() . "\n");
+      print (STDERR "AUTHORIZATION FAILED, access token from $tokensource not accepted, " . &LoginAdvice ($tokensource) . "\n");
       $exitvalue = 1;
       last;
     }
@@ -3149,7 +3150,7 @@ sub RefreshTokens {
   # a rotated refresh token that is not saved will fail on the next run
   my $saved = &SaveTokens ($body);
 
-  $tokensource = ( $saved ) ? &TokenFilePath() : "refresh (not saved)";
+  $tokensource = ( $saved ) ? &TokenFilePath() : "token refresh (not saved)";
   $refreshsource = $tokensource;
   $bearernoted = 0;
   print STDERR "Refreshed EarthScope access token, new token " .
@@ -3171,9 +3172,13 @@ sub GetAccessToken {
   my $force = shift;
 
   my $fileok = ( $tokensloaded ) ? 1 : &LoadTokens();
+  $failsource = undef;
 
   if ( ! $tokens{access_token} && ! $tokens{refresh_token} ) {
-    &WarnTokens (&TokenFilePath()) if ( ! $fileok );
+    if ( ! $fileok ) {
+      $failsource = &TokenFilePath();
+      &WarnTokens ($failsource);
+    }
     return undef;
   }
 
@@ -3206,38 +3211,32 @@ sub GetAccessToken {
   my $exp = ( $tokens{access_token} ) ? &JWTExpiry ($tokens{access_token}) : undef;
   return $tokens{access_token} if ( ! $force && defined $exp && $exp > time );
 
-  &WarnTokens ( ( $tokens{refresh_token} ) ? $refreshsource : $tokensource );
+  $failsource = ( $tokens{refresh_token} ) ? $refreshsource : $tokensource;
+  &WarnTokens ($failsource);
   return undef;
 } # End of GetAccessToken()
 
 
-# Return advice for getting a usable token.  Tokens set by the
-# ES_OAUTH2__ACCESS_TOKEN and ES_OAUTH2__REFRESH_TOKEN environment
-# variables override a login, so logging in would not help.
+# Return advice for getting a usable token, given the source of the
+# token that could not be used.  Tokens set by ES_OAUTH2__* environment
+# variables override a login, so advise changing the variable instead.
 sub LoginAdvice {
-  my @vars = grep { $ENV{$_} } ( 'ES_OAUTH2__ACCESS_TOKEN', 'ES_OAUTH2__REFRESH_TOKEN' );
+  my $source = shift;
 
-  return "update or unset " . join (' and ', @vars) if ( @vars );
+  return "update or unset $1" if ( defined $source && $source =~ /(ES_OAUTH2__\w+)/ );
   return "log in using: $scriptname --login";
 } # End of LoginAdvice()
 
 
-# Warn once that the tokens from a source could not be used.  Tokens
-# set by ES_OAUTH2__* environment variables override a login, so
-# advise changing them instead.
+# Warn once that the tokens from a source could not be used, the
+# advice follows in the authorization message
 sub WarnTokens {
   my $source = shift;
 
   return if ( $tokenswarned );
   $tokenswarned = 1;
 
-  if ( defined $source && $source =~ /ES_OAUTH2__/ ) {
-    print STDERR "WARNING: EarthScope tokens from $source are unusable, update or unset the variable\n";
-  }
-  else {
-    print STDERR "WARNING: EarthScope tokens from " . ( $source || &TokenFilePath() ) .
-      " are unusable, log in again using: $scriptname --login\n";
-  }
+  print STDERR "WARNING: EarthScope tokens from " . ( $source || &TokenFilePath() ) . " are unusable\n";
 } # End of WarnTokens()
 
 
